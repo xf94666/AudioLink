@@ -96,6 +96,72 @@ public class Net {
         return resp;
     }
 
+    /** 探测某地址是不是 AudioLink 服务端。 */
+    public static boolean ping(String host, int port, int timeoutMs) {
+        HttpURLConnection c = null;
+        try {
+            c = (HttpURLConnection) new URL("http://" + host + ":" + port + "/api/state").openConnection();
+            c.setConnectTimeout(timeoutMs);
+            c.setReadTimeout(timeoutMs);
+            c.setRequestProperty("Cache-Control", "no-store");
+            return c.getResponseCode() == 200;
+        } catch (Exception e) {
+            return false;
+        } finally {
+            if (c != null) {
+                c.disconnect();
+            }
+        }
+    }
+
+    /** 发一段文本过去，电脑端落成 .txt；返回落盘文件名。 */
+    public static String sendText(String host, int port, String text, String target) throws Exception {
+        byte[] body = new JSONObject().put("text", text).put("target", target).toString().getBytes("UTF-8");
+        HttpURLConnection c = (HttpURLConnection) new URL("http://" + host + ":" + port + "/api/text").openConnection();
+        c.setRequestMethod("POST");
+        c.setDoOutput(true);
+        c.setConnectTimeout(6000);
+        c.setReadTimeout(20000);
+        c.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+        c.setFixedLengthStreamingMode(body.length);
+        OutputStream os = c.getOutputStream();
+        os.write(body);
+        os.flush();
+        os.close();
+        int code = c.getResponseCode();
+        String resp = readAll(code >= 400 ? c.getErrorStream() : c.getInputStream());
+        c.disconnect();
+        if (code != 200) {
+            throw new IOException(resp.isEmpty() ? "HTTP " + code : resp);
+        }
+        return new JSONObject(resp).getString("name");
+    }
+
+    /** 直接读出电脑上某个文本文件的内容（最多 limit 字节），用于手机上查看。 */
+    public static String fetchText(String host, int port, String name, int limit) throws Exception {
+        String enc = URLEncoder.encode(name, "UTF-8").replace("+", "%20");
+        HttpURLConnection c = (HttpURLConnection) new URL("http://" + host + ":" + port + "/dl/" + enc).openConnection();
+        c.setConnectTimeout(6000);
+        c.setReadTimeout(15000);
+        try {
+            int code = c.getResponseCode();
+            if (code != 200) {
+                throw new IOException("HTTP " + code);
+            }
+            ByteArrayOutputStream bo = new ByteArrayOutputStream();
+            try (InputStream in = c.getInputStream()) {
+                byte[] buf = new byte[8192];
+                int n;
+                while (bo.size() < limit && (n = in.read(buf)) > 0) {
+                    bo.write(buf, 0, Math.min(n, limit - bo.size()));
+                }
+            }
+            return bo.toString("UTF-8");
+        } finally {
+            c.disconnect();
+        }
+    }
+
     public static String download(Context ctx, String host, int port, String name) throws Exception {
         String enc = URLEncoder.encode(name, "UTF-8").replace("+", "%20");
         HttpURLConnection c = (HttpURLConnection) new URL("http://" + host + ":" + port + "/dl/" + enc).openConnection();

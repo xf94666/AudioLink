@@ -281,6 +281,21 @@ async def api_upload(request: web.Request) -> web.Response:
     return web.json_response({"ok": True, "saved": saved})
 
 
+async def api_text(request: web.Request) -> web.Response:
+    """收一段纯文本，落成 .txt 文件（手机发的进「手机上传」，电脑发的进「发给手机」）。"""
+    try:
+        data = await request.json()
+    except Exception:
+        raise web.HTTPBadRequest(text="需要 JSON 请求体")
+    text = data.get("text") or ""
+    if not text.strip():
+        raise web.HTTPBadRequest(text="文本为空")
+    folder: Path = request.app["outbox"] if data.get("target") == "outbox" else request.app["inbox"]
+    dest = unique_path(folder, f"文本-{time.strftime('%Y%m%d-%H%M%S')}.txt")
+    dest.write_text(text, encoding="utf-8")
+    return web.json_response({"ok": True, "name": dest.name, "size": dest.stat().st_size})
+
+
 async def download(request: web.Request) -> web.StreamResponse:
     outbox: Path = request.app["outbox"]
     name = safe_name(request.match_info["name"])
@@ -326,39 +341,57 @@ PAGE = r"""<!DOCTYPE html>
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#0f1115">
 <title>AudioLink</title>
+<script>
+/* 先定主题再渲染，避免闪白/闪黑 */
+(function () {
+  var t = localStorage.getItem('theme');
+  if (!t) t = matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+  document.documentElement.dataset.theme = t;
+})();
+</script>
 <style>
-:root{--bg:#0f1115;--card:#171a21;--line:#242a35;--txt:#e8ecf3;--dim:#8c97a8;--acc:#4f8cff;--ok:#39d98a;--warn:#ffb648}
+:root{--bg:#0f1115;--card:#171a21;--line:#242a35;--txt:#e8ecf3;--dim:#8c97a8;--acc:#4f8cff;
+ --ok:#39d98a;--warn:#ffb648;--soft:#232a36;--dash:#2f3746;--hot:#141c2b;--sep:#1d222c;--chip:#1e2430}
+html[data-theme=light]{--bg:#f4f6fa;--card:#ffffff;--line:#e3e8f1;--txt:#151a22;--dim:#65707e;
+ --acc:#2f6fe4;--ok:#0f9d63;--warn:#b87400;--soft:#eef2f8;--dash:#ccd5e2;--hot:#e9f0fd;--sep:#e8edf4;--chip:#e9eef6}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
 body{margin:0 auto;padding:16px 14px 40px;max-width:640px;background:var(--bg);color:var(--txt);
- font:15px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,"Noto Sans SC",sans-serif}
+ font:15px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,"Noto Sans SC",sans-serif;
+ transition:background .18s,color .18s}
 header{display:flex;align-items:center;gap:8px;margin:4px 0 16px}
 h1{font-size:18px;margin:0;font-weight:600;letter-spacing:.3px}
-.badge{font-size:11px;padding:2px 8px;border-radius:999px;background:#1e2430;color:var(--dim)}
+.badge{font-size:11px;padding:2px 8px;border-radius:999px;background:var(--chip);color:var(--dim)}
+.badge.grow{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px;margin-bottom:14px}
 .card h2{font-size:13px;margin:0 0 10px;color:var(--dim);font-weight:600;letter-spacing:.5px}
-button{font:inherit;border:0;border-radius:10px;padding:10px 14px;background:#232a36;color:var(--txt);cursor:pointer}
+button{font:inherit;border:0;border-radius:10px;padding:10px 14px;background:var(--soft);color:var(--txt);cursor:pointer}
 button.primary{background:var(--acc);color:#fff;font-weight:600}
+button.ghost{background:transparent;color:var(--dim);padding:8px 10px}
 button:disabled{opacity:.45}
 .row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
-.drop{border:1.5px dashed #2f3746;border-radius:12px;padding:22px 12px;text-align:center;color:var(--dim);transition:.15s}
-.drop.hot{border-color:var(--acc);background:#141c2b}
+.drop{border:1.5px dashed var(--dash);border-radius:12px;padding:22px 12px;text-align:center;color:var(--dim);transition:.15s}
+.drop.hot{border-color:var(--acc);background:var(--hot)}
 ul{list-style:none;margin:0;padding:0}
-li.file{display:flex;align-items:center;gap:10px;padding:9px 0;border-bottom:1px solid #1d222c}
+li.file{display:flex;align-items:center;gap:10px;padding:9px 0;border-bottom:1px solid var(--sep)}
 li.file:last-child{border-bottom:0}
 li.file .nm{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 li.file .sz{color:var(--dim);font-size:12px;flex:none}
 a.dl{color:var(--acc);text-decoration:none;font-size:13px;flex:none}
-.dot{width:8px;height:8px;border-radius:50%;background:#3a4354;display:inline-block;margin-right:6px}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--dash);display:inline-block;margin-right:6px}
 .dot.on{background:var(--ok);box-shadow:0 0 8px var(--ok)}
 .dot.warn{background:var(--warn)}
 .mono{font-variant-numeric:tabular-nums;color:var(--dim);font-size:12px}
 input[type=range]{width:100%;accent-color:var(--acc)}
-.prog{height:4px;background:#232a36;border-radius:2px;overflow:hidden;margin-top:10px;display:none}
+textarea{width:100%;min-height:86px;resize:vertical;font:inherit;color:var(--txt);background:var(--bg);
+ border:1px solid var(--line);border-radius:10px;padding:10px 12px;outline:none}
+textarea:focus{border-color:var(--acc)}
+.prog{height:4px;background:var(--soft);border-radius:2px;overflow:hidden;margin-top:10px;display:none}
 .prog i{display:block;height:100%;width:0;background:var(--acc);transition:width .12s}
 </style>
 </head>
 <body>
-<header><h1>AudioLink</h1><span class="badge" id="host"></span></header>
+<header><h1>AudioLink</h1><span class="badge" id="host"></span>
+  <button class="ghost" id="theme" title="切换浅色 / 深色">◐</button></header>
 
 <div class="card">
   <h2>电脑音频 → 耳机</h2>
@@ -371,7 +404,16 @@ input[type=range]{width:100%;accent-color:var(--acc)}
     <input type="range" id="vol" min="0" max="100" value="80">
   </div>
   <div class="mono" id="ainfo" style="margin-top:8px"></div>
-  <div class="mono" style="margin-top:8px;color:#6f7a8b">使用中请保持本页在前台、屏幕常亮；熄屏后浏览器会暂停音频。</div>
+  <div class="mono" style="margin-top:8px;color:var(--dim)">使用中请保持本页在前台、屏幕常亮；熄屏后浏览器会暂停音频。</div>
+</div>
+
+<div class="card">
+  <h2>发文本到手机</h2>
+  <textarea id="txt" placeholder="输入或粘贴文本，点发送后会变成 .txt 出现在手机的「电脑里的文件」里"></textarea>
+  <div class="row" style="margin-top:10px;justify-content:space-between">
+    <span class="mono" id="tstat"></span>
+    <button class="primary" id="tsend">发送到手机</button>
+  </div>
 </div>
 
 <div class="card">
@@ -396,6 +438,21 @@ const $ = s => document.querySelector(s);
 const RATE = 48000, TARGET_LATENCY = 0.22;
 const fmt = n => n < 1024 ? n + 'B' : n < 1048576 ? (n/1024).toFixed(1) + 'KB' : (n/1048576).toFixed(1) + 'MB';
 $('#host').textContent = location.host;
+
+/* ---------------- 浅色 / 深色 ---------------- */
+const themeBtn = $('#theme');
+function paintTheme() {
+  const t = document.documentElement.dataset.theme;
+  themeBtn.textContent = t === 'light' ? '☀' : '☾';
+  document.querySelector('meta[name=theme-color]').content = t === 'light' ? '#f4f6fa' : '#0f1115';
+}
+paintTheme();
+themeBtn.onclick = () => {
+  const next = document.documentElement.dataset.theme === 'light' ? 'dark' : 'light';
+  document.documentElement.dataset.theme = next;
+  localStorage.setItem('theme', next);
+  paintTheme();
+};
 
 /* ---------------- 音频播放 ---------------- */
 let ctx = null, ws = null, gain = null, playHead = 0, recvBytes = 0, statTimer = 0, gotAudio = false;
@@ -501,6 +558,30 @@ async function uploadAll(files) {
   setTimeout(() => { $('#pbox').style.display = 'none'; $('#pbar').style.width = '0'; }, 900);
 }
 
+/* ---------------- 发文本到手机 ---------------- */
+$('#tsend').onclick = async () => {
+  const text = $('#txt').value;
+  if (!text.trim()) { $('#tstat').textContent = '先输入或粘贴内容'; return; }
+  $('#tsend').disabled = true;
+  $('#tstat').textContent = '发送中…';
+  try {
+    const r = await fetch('/api/text', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: text, target: 'outbox' })
+    });
+    const raw = await r.text();
+    if (!r.ok) throw new Error(raw || ('HTTP ' + r.status));
+    const d = JSON.parse(raw);
+    $('#tstat').textContent = '已发送 ' + d.name;
+    $('#txt').value = '';
+    loadFiles();
+  } catch (e) {
+    $('#tstat').textContent = '发送失败：' + e.message;
+  }
+  $('#tsend').disabled = false;
+};
+
 /* ---------------- 电脑文件列表 ---------------- */
 async function loadFiles() {
   try {
@@ -511,7 +592,7 @@ async function loadFiles() {
       $('#fstat').textContent = '目录为空';
       const li = document.createElement('li');
       li.className = 'file';
-      li.innerHTML = '<span class="nm" style="color:#6f7a8b">把文件放进电脑的「发给手机」目录，再点刷新</span>';
+      li.innerHTML = '<span class="nm" style="color:var(--dim)">把文件放进电脑的「发给手机」目录，再点刷新</span>';
       ul.appendChild(li);
       return;
     }
@@ -679,12 +760,12 @@ def print_banner(port: int, inbox: Path, outbox: Path, adb_status: str) -> None:
         print("  未检测到局域网地址，请使用 USB 方式。")
     print(f"  USB（本地回环）      : http://127.0.0.1:{port}")
     print(f"    {adb_status}")
-    print(f"  自动发现             : UDP {port + 1} 已开启（App 点「自动发现」）")
+    print(f"  自动发现             : UDP {port + 1} 已开启（App 启动后自动发现，无需输入 IP）")
     print()
     print(f"  手机 -> 电脑 落盘目录 : {inbox}")
     print(f"  电脑 -> 手机 取文件   : {outbox}")
     print()
-    print("  蓝牙：手机开启「蓝牙网络共享」并与电脑配对，再在 App 点自动发现。")
+    print("  蓝牙：手机开启「蓝牙网络共享」并与电脑配对，App 会自动发现（无需手动填 IP）。")
     print("  手机打不开时，请在 Windows 防火墙放行 Python（专用/公用网络）。")
     print("  按 Ctrl+C 退出。")
     print("=" * 60)
@@ -720,6 +801,7 @@ async def run(args: argparse.Namespace) -> None:
     app.router.add_get("/api/state", api_state)
     app.router.add_get("/api/files", api_files)
     app.router.add_post("/api/upload", api_upload)
+    app.router.add_post("/api/text", api_text)
     app.router.add_get("/dl/{name}", download)
     app.router.add_get("/ws/audio", ws_audio)
 

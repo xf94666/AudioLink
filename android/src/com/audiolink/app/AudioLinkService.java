@@ -44,8 +44,8 @@ public class AudioLinkService extends Service {
     private volatile boolean stopped = true;
     private PowerManager.WakeLock wakeLock;
     private WifiManager.WifiLock wifiLock;
-    private String host = "127.0.0.1";
-    private int port = 8765;
+    private volatile String host = "127.0.0.1";
+    private volatile int port = 8765;
 
     @Override
     public IBinder onBind(Intent intent) {
@@ -62,15 +62,25 @@ public class AudioLinkService extends Service {
             return START_NOT_STICKY;
         }
 
-        if (intent.getStringExtra(EXTRA_HOST) != null) {
-            host = intent.getStringExtra(EXTRA_HOST);
+        String newHost = intent.getStringExtra(EXTRA_HOST);
+        int newPort = intent.getIntExtra(EXTRA_PORT, port);
+        boolean targetChanged = newHost != null && (!newHost.equals(host) || newPort != port);
+        if (newHost != null) {
+            host = newHost;
         }
-        port = intent.getIntExtra(EXTRA_PORT, port);
+        port = newPort;
 
         startForeground(NOTIFY_ID, buildNotification("正在连接 " + host + ":" + port));
         active = true;
         acquireLocks();
         startStreaming();
+        if (targetChanged) {
+            // 自动发现换了地址：掐断当前连接，streamLoop 会用新地址重连
+            WsClient w = ws;
+            if (w != null) {
+                w.close();
+            }
+        }
         return START_STICKY;
     }
 
