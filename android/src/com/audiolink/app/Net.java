@@ -1,0 +1,286 @@
+package com.audiolink.app;
+
+import android.content.ContentValues;
+import android.content.Context;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Environment;
+import android.provider.MediaStore;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
+import java.net.HttpURLConnection;
+import java.net.InetAddress;
+import java.net.InterfaceAddress;
+import java.net.NetworkInterface;
+import java.net.URL;
+import java.net.URLEncoder;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+
+/** HTTP 文件互传 + UDP 自动发现。 */
+public class Net {
+
+    public static class FileItem {
+        public final String name;
+        public final long size;
+
+        FileItem(String name, long size) {
+            this.name = name;
+            this.size = size;
+        }
+    }
+
+    private static final int DISCOVER_PORT = 8766;
+
+    public static List<FileItem> listFiles(String host, int port) throws Exception {
+        String body = get("http://" + host + ":" + port + "/api/files");
+        JSONArray arr = new JSONObject(body).getJSONArray("files");
+        List<FileItem> out = new ArrayList<>();
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject o = arr.getJSONObject(i);
+            out.add(new FileItem(o.getString("name"), o.optLong("size")));
+        }
+        return out;
+    }
+
+    public static String upload(String host, int port, String fileName, InputStream data,
+                                long size) throws Exception {
+        String boundary = "----audiolink" + System.currentTimeMillis();
+        byte[] head = ("--" + boundary + "\r\n"
+                + "Content-Disposition: form-data; name=\"file\"; filename=\"" + fileName + "\"\r\n"
+                + "Content-Type: application/octet-stream\r\n\r\n").getBytes("UTF-8");
+        byte[] tail = ("\r\n--" + boundary + "--\r\n").getBytes("UTF-8");
+
+        HttpURLConnection c = (HttpURLConnection) new URL("http://" + host + ":" + port + "/api/upload").openConnection();
+        c.setRequestMethod("POST");
+        c.setDoOutput(true);
+        c.setConnectTimeout(8000);
+        c.setReadTimeout(60000);
+        c.setRequestProperty("Content-Type", "multipart/form-data; boundary=" + boundary);
+        if (size > 0) {
+            c.setFixedLengthStreamingMode(head.length + size + tail.length);
+        } else {
+            c.setChunkedStreamingMode(64 * 1024);
+        }
+
+        OutputStream os = c.getOutputStream();
+        os.write(head);
+        byte[] buf = new byte[64 * 1024];
+        int n;
+        while ((n = data.read(buf)) > 0) {
+            os.write(buf, 0, n);
+        }
+        os.write(tail);
+        os.flush();
+        os.close();
+
+        int code = c.getResponseCode();
+        String resp = readAll(code >= 400 ? c.getErrorStream() : c.getInputStream());
+        c.disconnect();
+        if (code != 200) {
+            throw new IOException("HTTP " + code + " " + resp);
+        }
+        return resp;
+    }
+
+    public static String download(Context ctx, String host, int port, String name) throws Exception {
+        String enc = URLEncoder.encode(name, "UTF-8").replace("+", "%20");
+        HttpURLConnection c = (HttpURLConnection) new URL("http://" + host + ":" + port + "/dl/" + enc).openConnection();
+        c.setConnectTimeout(8000);
+        c.setReadTimeout(60000);
+        int code = c.getResponseCode();
+        if (code != 200) {
+            c.disconnect();
+            throw new IOException("HTTP " + code);
+        }
+        String saved = saveToDownloads(ctx, name, c.getInputStream());
+        c.disconnect();
+        return saved;
+    }
+
+    private static String saveToDownloads(Context ctx, String name, InputStream data) throws Exception {
+        if (Build.VERSION.SDK_INT >= 29) {
+            ContentValues v = new ContentValues();
+            v.put(MediaStore.Downloads.DISPLAY_NAME, name);
+            v.put(MediaStore.Downloads.MIME_TYPE, guessMime(name));
+            v.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/AudioLink");
+            v.put(MediaStore.Downloads.IS_PENDING, 1);
+            Uri uri = ctx.getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
+            if (uri == null) {
+                throw new IOException("无法创建下载项");
+            }
+            try (OutputStream os = ctx.getContentResolver().openOutputStream(uri)) {
+                copy(data, os);
+            }
+            ContentValues done = new ContentValues();
+            done.put(MediaStore.Downloads.IS_PENDING, 0);
+            ctx.getContentResolver().update(uri, done, null, null);
+            return "Download/AudioLink/" + name;
+        }
+        File dir = new File(ctx.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "AudioLink");
+        if (!dir.exists() && !dir.mkdirs()) {
+            throw new IOException("无法创建目录");
+        }
+        File f = new File(dir, name);
+        try (OutputStream os = new FileOutputStream(f)) {
+            copy(data, os);
+        }
+        return f.getAbsolutePath();
+    }
+
+    private static String guessMime(String name) {
+        String n = name.toLowerCase();
+        if (n.endsWith(".txt") || n.endsWith(".md") || n.endsWith(".log")) {
+            return "text/plain";
+        }
+        if (n.endsWith(".png")) {
+            return "image/png";
+        }
+        if (n.endsWith(".jpg") || n.endsWith(".jpeg")) {
+            return "image/jpeg";
+        }
+        if (n.endsWith(".pdf")) {
+            return "application/pdf";
+        }
+        return "application/octet-stream";
+    }
+
+    /** 广播发现服务端，返回 {host, port}，失败返回 null。多个网卡同时应答时择优。 */
+    public static String[] discover(int timeoutMs) {
+        DatagramSocket ds = null;
+        try {
+            ds = new DatagramSocket();
+            ds.setBroadcast(true);
+            byte[] msg = "AUDIOLINK?".getBytes("UTF-8");
+            Set<InetAddress> targets = new HashSet<>();
+            targets.add(InetAddress.getByName("255.255.255.255"));
+            for (NetworkInterface ni : Collections.list(NetworkInterface.getNetworkInterfaces())) {
+                if (!ni.isUp() || ni.isLoopback()) {
+                    continue;
+                }
+                for (InterfaceAddress ia : ni.getInterfaceAddresses()) {
+                    InetAddress b = ia.getBroadcast();
+                    if (b != null) {
+                        targets.add(b);
+                    }
+                }
+            }
+            for (InetAddress t : targets) {
+                try {
+                    ds.send(new DatagramPacket(msg, msg.length, t, DISCOVER_PORT));
+                } catch (IOException ignored) {
+                }
+            }
+
+            long deadline = System.currentTimeMillis() + timeoutMs;
+            String bestHost = null;
+            String bestPort = null;
+            int bestScore = Integer.MAX_VALUE;
+            while (true) {
+                long left = deadline - System.currentTimeMillis();
+                if (left <= 0) {
+                    break;
+                }
+                ds.setSoTimeout((int) Math.max(1, left));
+                byte[] buf = new byte[128];
+                DatagramPacket r = new DatagramPacket(buf, buf.length);
+                try {
+                    ds.receive(r);
+                } catch (java.net.SocketTimeoutException e) {
+                    break;
+                }
+                String reply = new String(buf, 0, r.getLength(), "UTF-8").trim();
+                if (!reply.startsWith("AUDIOLINK:")) {
+                    continue;
+                }
+                String host = r.getAddress().getHostAddress();
+                int score = ipScore(host);
+                if (score < bestScore) {
+                    bestScore = score;
+                    bestHost = host;
+                    bestPort = reply.substring("AUDIOLINK:".length());
+                }
+                if (score == 0) {
+                    break;
+                }
+            }
+            return bestHost == null ? null : new String[]{bestHost, bestPort};
+        } catch (Exception e) {
+            return null;
+        } finally {
+            if (ds != null) {
+                ds.close();
+            }
+        }
+    }
+
+    /** 物理网段优先，代理/虚拟网卡（198.18/198.19/100.64）排最后。 */
+    private static int ipScore(String ip) {
+        if (ip.startsWith("192.168.")) {
+            return 0;
+        }
+        if (ip.startsWith("10.")) {
+            return 1;
+        }
+        if (ip.startsWith("172.")) {
+            try {
+                int s = Integer.parseInt(ip.split("\\.")[1]);
+                if (s >= 16 && s <= 31) {
+                    return 2;
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        if (ip.startsWith("198.18.") || ip.startsWith("198.19.") || ip.startsWith("100.")) {
+            return 9;
+        }
+        return 5;
+    }
+
+    private static String get(String url) throws IOException {
+        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+        c.setConnectTimeout(6000);
+        c.setReadTimeout(15000);
+        c.setRequestProperty("Cache-Control", "no-store");
+        try {
+            int code = c.getResponseCode();
+            if (code != 200) {
+                throw new IOException("HTTP " + code);
+            }
+            return readAll(c.getInputStream());
+        } finally {
+            c.disconnect();
+        }
+    }
+
+    private static String readAll(InputStream in) throws IOException {
+        if (in == null) {
+            return "";
+        }
+        ByteArrayOutputStream bo = new ByteArrayOutputStream();
+        copy(in, bo);
+        return bo.toString("UTF-8");
+    }
+
+    private static void copy(InputStream in, OutputStream out) throws IOException {
+        byte[] buf = new byte[64 * 1024];
+        int n;
+        while ((n = in.read(buf)) > 0) {
+            out.write(buf, 0, n);
+        }
+        out.flush();
+    }
+}

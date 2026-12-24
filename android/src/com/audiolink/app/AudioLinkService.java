@@ -1,0 +1,313 @@
+package com.audiolink.app;
+
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.app.Service;
+import android.content.Intent;
+import android.media.AudioAttributes;
+import android.media.AudioFormat;
+import android.media.AudioTrack;
+import android.net.wifi.WifiManager;
+import android.os.Build;
+import android.os.IBinder;
+import android.os.PowerManager;
+
+/**
+ * 前台服务：维持 WebSocket 音频流并写入 AudioTrack。
+ * 配合 PARTIAL_WAKE_LOCK 与 WifiLock，可实现息屏后继续播放。
+ */
+public class AudioLinkService extends Service {
+
+    public static final String ACTION_START = "com.audiolink.app.START";
+    public static final String ACTION_STOP = "com.audiolink.app.STOP";
+    public static final String EXTRA_HOST = "host";
+    public static final String EXTRA_PORT = "port";
+
+    private static final int SAMPLE_RATE = 48000;
+    private static final int CHUNK_BYTES = 3840; // 20ms 立体声 16bit
+    private static final String CHANNEL_ID = "audiolink_playback";
+    private static final int NOTIFY_ID = 1001;
+
+    /** 供界面轮询的运行状态。 */
+    public static volatile boolean active = false;
+    public static volatile boolean running = false;
+    public static volatile String status = "未连接";
+    public static volatile long frames = 0;
+    public static volatile long bytes = 0;
+    public static volatile int level = 0;
+
+    private WsClient ws;
+    private AudioTrack track;
+    private Thread worker;
+    private volatile boolean stopped = true;
+    private PowerManager.WakeLock wakeLock;
+    private WifiManager.WifiLock wifiLock;
+    private String host = "127.0.0.1";
+    private int port = 8765;
+
+    @Override
+    public IBinder onBind(Intent intent) {
+        return null;
+    }
+
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        if (intent == null) {
+            return START_NOT_STICKY;
+        }
+        if (ACTION_STOP.equals(intent.getAction())) {
+            shutdown();
+            return START_NOT_STICKY;
+        }
+
+        if (intent.getStringExtra(EXTRA_HOST) != null) {
+            host = intent.getStringExtra(EXTRA_HOST);
+        }
+        port = intent.getIntExtra(EXTRA_PORT, port);
+
+        startForeground(NOTIFY_ID, buildNotification("正在连接 " + host + ":" + port));
+        active = true;
+        acquireLocks();
+        startStreaming();
+        return START_STICKY;
+    }
+
+    private void startStreaming() {
+        if (worker != null && worker.isAlive()) {
+            return;
+        }
+        stopped = false;
+        frames = 0;
+        bytes = 0;
+        level = 0;
+        worker = new Thread(this::streamLoop, "audiolink-stream");
+        worker.start();
+    }
+
+    private void streamLoop() {
+        while (!stopped) {
+            try {
+                status = "连接中 " + host + ":" + port;
+                ws = new WsClient(host, port, "/ws/audio");
+                ws.connect(6000);
+                createTrack();
+                status = "正在播放";
+                running = true;
+                notifyText("正在播放 " + host + ":" + port);
+
+                ws.loop(new WsClient.Listener() {
+                    @Override
+                    public void onOpen() {
+                    }
+
+                    @Override
+                    public void onAudio(byte[] pcm) {
+                        AudioTrack t = track;
+                        if (t == null) {
+                            return;
+                        }
+                        try {
+                            t.write(pcm, 0, pcm.length);
+                            frames++;
+                            bytes += pcm.length;
+                            if ((frames & 31) == 0) {
+                                updateLevel(pcm);
+                            }
+                        } catch (Exception e) {
+                            stopped = true;
+                        }
+                    }
+
+                    @Override
+                    public void onClosed(String reason) {
+                        status = "断开: " + reason;
+                    }
+                });
+            } catch (Exception e) {
+                status = "连接失败: " + e.getMessage();
+            } finally {
+                running = false;
+                releaseTrack();
+                if (ws != null) {
+                    ws.close();
+                    ws = null;
+                }
+            }
+            if (!stopped) {
+                try {
+                    Thread.sleep(1200);
+                } catch (InterruptedException e) {
+                    break;
+                }
+            }
+        }
+        status = "已停止";
+        active = false;
+        stopForegroundCompat();
+        stopSelf();
+    }
+
+    private void createTrack() {
+        releaseTrack();
+        int min = AudioTrack.getMinBufferSize(SAMPLE_RATE,
+                AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT);
+        int size = Math.max(min, CHUNK_BYTES * 8); // ≈160ms 抖动缓冲
+        AudioTrack t = new AudioTrack.Builder()
+                .setAudioAttributes(new AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                        .build())
+                .setAudioFormat(new AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(SAMPLE_RATE)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                        .build())
+                .setBufferSizeInBytes(size)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .build();
+        t.play();
+        track = t;
+    }
+
+    private void releaseTrack() {
+        AudioTrack t = track;
+        track = null;
+        if (t != null) {
+            try {
+                t.stop();
+            } catch (Exception ignored) {
+            }
+            try {
+                t.release();
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    private void updateLevel(byte[] pcm) {
+        int peak = 0;
+        for (int i = 0; i + 1 < pcm.length; i += 2) {
+            int v = (short) ((pcm[i] & 0xff) | (pcm[i + 1] << 8));
+            if (v < 0) {
+                v = -v;
+            }
+            if (v > peak) {
+                peak = v;
+            }
+        }
+        level = Math.min(100, peak * 100 / 32768);
+    }
+
+    private void acquireLocks() {
+        PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+        if (pm != null && wakeLock == null) {
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AudioLink:audio");
+            wakeLock.setReferenceCounted(false);
+            wakeLock.acquire();
+        }
+        WifiManager wm = (WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
+        if (wm != null && wifiLock == null) {
+            wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "AudioLink:wifi");
+            wifiLock.setReferenceCounted(false);
+            wifiLock.acquire();
+        }
+    }
+
+    private void releaseLocks() {
+        if (wakeLock != null) {
+            try {
+                if (wakeLock.isHeld()) {
+                    wakeLock.release();
+                }
+            } catch (Exception ignored) {
+            }
+            wakeLock = null;
+        }
+        if (wifiLock != null) {
+            try {
+                if (wifiLock.isHeld()) {
+                    wifiLock.release();
+                }
+            } catch (Exception ignored) {
+            }
+            wifiLock = null;
+        }
+    }
+
+    private void shutdown() {
+        stopped = true;
+        active = false;
+        running = false;
+        if (ws != null) {
+            ws.close();
+            ws = null;
+        }
+        releaseTrack();
+        if (worker != null) {
+            worker.interrupt();
+            worker = null;
+        }
+        releaseLocks();
+        status = "已停止";
+        active = false;
+        stopForegroundCompat();
+        stopSelf();
+    }
+
+    private void stopForegroundCompat() {
+        if (Build.VERSION.SDK_INT >= 24) {
+            stopForeground(STOP_FOREGROUND_REMOVE);
+        } else {
+            stopForeground(true);
+        }
+    }
+
+    private void notifyText(String text) {
+        try {
+            NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+            if (nm != null) {
+                nm.notify(NOTIFY_ID, buildNotification(text));
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private Notification buildNotification(String text) {
+        if (Build.VERSION.SDK_INT >= 26) {
+            NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+            if (nm != null && nm.getNotificationChannel(CHANNEL_ID) == null) {
+                NotificationChannel ch = new NotificationChannel(
+                        CHANNEL_ID, "音频播放", NotificationManager.IMPORTANCE_LOW);
+                ch.setShowBadge(false);
+                nm.createNotificationChannel(ch);
+            }
+        }
+        Intent open = new Intent(this, MainActivity.class);
+        PendingIntent pi = PendingIntent.getActivity(this, 0, open,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        Notification.Builder b = Build.VERSION.SDK_INT >= 26
+                ? new Notification.Builder(this, CHANNEL_ID)
+                : new Notification.Builder(this);
+        return b.setContentTitle("AudioLink 播放电脑音频")
+                .setContentText(text)
+                .setSmallIcon(android.R.drawable.ic_media_play)
+                .setContentIntent(pi)
+                .setOngoing(true)
+                .build();
+    }
+
+    @Override
+    public void onDestroy() {
+        stopped = true;
+        running = false;
+        if (ws != null) {
+            ws.close();
+            ws = null;
+        }
+        releaseTrack();
+        releaseLocks();
+        super.onDestroy();
+    }
+}

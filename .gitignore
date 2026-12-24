@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+
+# 运行日志
+server.log
+
+# Android 构建中间产物与签名文件
+android/build/
+android/debug.keystore
+android/audiolink.apk
+android/*.idsig
+
+# 传输目录内容（目录本身保留）
+手机上传/*
+发给手机/*
+!手机上传/.gitkeep
+!发给手机/.gitkeep
