@@ -19,6 +19,7 @@ import java.io.OutputStream;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.HttpURLConnection;
+import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.InterfaceAddress;
 import java.net.NetworkInterface;
@@ -224,17 +225,51 @@ public class Net {
         return "application/octet-stream";
     }
 
+    /** 本机是否存在某个可用（已连上 IP）的网卡，hint 形如 wlan / pan / rmnet。 */
+    public static boolean hasIface(String hint) {
+        try {
+            for (NetworkInterface ni : Collections.list(NetworkInterface.getNetworkInterfaces())) {
+                if (!ni.isUp() || ni.isLoopback()) {
+                    continue;
+                }
+                if (!ni.getName().toLowerCase().contains(hint)) {
+                    continue;
+                }
+                for (InterfaceAddress ia : ni.getInterfaceAddresses()) {
+                    if (ia.getAddress() instanceof Inet4Address) {
+                        return true;
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return false;
+    }
+
     /** 广播发现服务端，返回 {host, port}，失败返回 null。多个网卡同时应答时择优。 */
     public static String[] discover(int timeoutMs) {
+        return discover(timeoutMs, null);
+    }
+
+    /**
+     * 只在名字含 ifaceHint 的网卡上广播（null 表示所有网卡）。
+     * 用来区分「走 WiFi」还是「走蓝牙网络共享」。
+     */
+    public static String[] discover(int timeoutMs, String ifaceHint) {
         DatagramSocket ds = null;
         try {
             ds = new DatagramSocket();
             ds.setBroadcast(true);
             byte[] msg = "AUDIOLINK?".getBytes("UTF-8");
             Set<InetAddress> targets = new HashSet<>();
-            targets.add(InetAddress.getByName("255.255.255.255"));
+            if (ifaceHint == null) {
+                targets.add(InetAddress.getByName("255.255.255.255"));
+            }
             for (NetworkInterface ni : Collections.list(NetworkInterface.getNetworkInterfaces())) {
                 if (!ni.isUp() || ni.isLoopback()) {
+                    continue;
+                }
+                if (ifaceHint != null && !ni.getName().toLowerCase().contains(ifaceHint)) {
                     continue;
                 }
                 for (InterfaceAddress ia : ni.getInterfaceAddresses()) {
@@ -243,6 +278,9 @@ public class Net {
                         targets.add(b);
                     }
                 }
+            }
+            if (targets.isEmpty()) {
+                return null;
             }
             for (InetAddress t : targets) {
                 try {
