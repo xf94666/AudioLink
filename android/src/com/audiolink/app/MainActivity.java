@@ -57,12 +57,14 @@ public class MainActivity extends Activity {
     private volatile int port = DEFAULT_PORT;
     private volatile String routeLabel = "";
     private volatile boolean connecting = false;
+    private String deviceName = "";
+    private String pcName = "";
     private int mode = MODE_AUTO;
 
     private boolean night;
     private int cBg, cCard, cText, cDim, cAccent, cLine, cSoft, cOk, cWarn, cDanger, cOnAccent;
 
-    private TextView tvChip, tvHero, tvSub, tvStats, tvHint, tvSendStat, tvUpload, tvFiles;
+    private TextView tvChip, tvHero, tvSub, tvStats, tvHint, tvSendStat, tvUpload, tvFiles, tvDev;
     private Button btnMain, btnFix, btnSend;
     private ProgressBar levelBar;
     private EditText etText;
@@ -78,6 +80,9 @@ public class MainActivity extends Activity {
             refreshStatus();
             if (++tick % 20 == 0) {
                 checkAlive();
+                if (host != null) {
+                    sendHello();
+                }
             }
             if (polling) {
                 ui.postDelayed(this, 500);
@@ -103,6 +108,7 @@ public class MainActivity extends Activity {
         }
         getWindow().getDecorView().setSystemUiVisibility(uiFlags);
         mode = getSharedPreferences(PREFS, MODE_PRIVATE).getInt("mode", MODE_AUTO);
+        deviceName = getSharedPreferences(PREFS, MODE_PRIVATE).getString("devname", Build.MODEL);
         setContentView(buildUi());
         askNotificationPermission();
         autoConnect();
@@ -311,6 +317,27 @@ public class MainActivity extends Activity {
         }
         paintChips();
 
+        // 设备名（电脑端就靠这个名字认出本机，不用再盯着 IP）
+        LinearLayout devRow = new LinearLayout(this);
+        devRow.setOrientation(LinearLayout.HORIZONTAL);
+        devRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams drp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        drp.topMargin = dp(10);
+        root.addView(devRow, drp);
+
+        tvDev = new TextView(this);
+        tvDev.setText("设备名：" + deviceName);
+        tvDev.setTextColor(cDim);
+        tvDev.setTextSize(11);
+        devRow.addView(tvDev, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        Button rename = pill("改名", cSoft);
+        rename.setTextColor(cText);
+        rename.setOnClickListener(v -> renameDevice());
+        devRow.addView(rename);
+
         // 提示 + 一键处理
         LinearLayout hintRow = new LinearLayout(this);
         hintRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -507,6 +534,83 @@ public class MainActivity extends Activity {
         }
     }
 
+    /** 上报设备名，让电脑端能看到「谁连上来了」，并读回电脑名与选中状态。 */
+    private void sendHello() {
+        final String h = host;
+        if (h == null) {
+            return;
+        }
+        final int p = port;
+        new Thread(() -> {
+            try {
+                org.json.JSONObject r = Net.hello(h, p, deviceName, linkLabel());
+                final String pc = r.optString("pc", "");
+                final boolean sel = r.optBoolean("selected", true);
+                final String target = r.optString("target", "");
+                ui.post(() -> {
+                    pcName = pc;
+                    if (host != null) {
+                        tvSub.setText((pc.isEmpty() ? "" : pc + " · ") + host + ":" + port);
+                    }
+                    if (!sel && !target.isEmpty()) {
+                        tvHint.setText("电脑端现在选中的是「" + target + "」");
+                    }
+                });
+            } catch (Exception ignored) {
+                // 心跳失败不用打扰用户，下一轮自动重试
+            }
+        }).start();
+    }
+
+    private String linkLabel() {
+        String r = routeLabel;
+        return (r == null || r.isEmpty()) ? "网络" : r;
+    }
+
+    private void renameDevice() {
+        final EditText et = new EditText(this);
+        et.setText(deviceName);
+        et.setSelection(et.getText().length());
+        et.setTextColor(cText);
+        et.setHintTextColor(cDim);
+        et.setSingleLine(true);
+        et.setBackground(shapeStroke(cBg, cLine, 10));
+        et.setPadding(dp(12), dp(10), dp(12), dp(10));
+
+        LinearLayout wrap = new LinearLayout(this);
+        wrap.setPadding(dp(20), dp(10), dp(20), 0);
+        wrap.addView(et, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        AlertDialog dlg = new AlertDialog.Builder(this, dialogTheme())
+                .setTitle("设备名（电脑端会显示这个名字）")
+                .setView(wrap)
+                .setPositiveButton("保存", (d, w) -> {
+                    String v = et.getText().toString().trim();
+                    if (v.isEmpty()) {
+                        return;
+                    }
+                    deviceName = v;
+                    getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString("devname", v).apply();
+                    if (tvDev != null) {
+                        tvDev.setText("设备名：" + v);
+                    }
+                    sendHello();
+                })
+                .setNegativeButton("取消", null)
+                .create();
+        dlg.getWindow().setSoftInputMode(
+                android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
+        dlg.show();
+        et.requestFocus();
+    }
+
+    /** 跟随深浅色的系统对话框主题，避免浅色页面弹出纯黑对话框。 */
+    private int dialogTheme() {
+        return night ? android.R.style.Theme_DeviceDefault_Dialog_Alert
+                : android.R.style.Theme_DeviceDefault_Light_Dialog_Alert;
+    }
+
     private void openTetherSettings() {
         try {
             startActivity(new Intent("android.settings.TETHER_SETTINGS"));
@@ -581,7 +685,8 @@ public class MainActivity extends Activity {
                     saveAddr(fHost + ":" + fPort);
                 }
                 setConn(fKind, cOk);
-                tvSub.setText(fHost + ":" + fPort);
+                tvSub.setText((pcName.isEmpty() ? "" : pcName + " · ") + fHost + ":" + fPort);
+                sendHello();
                 tvHint.setText("");
                 btnFix.setVisibility(View.GONE);
                 tvHero.setText(AudioLinkService.active ? "正在播放" : "准备就绪");
@@ -898,7 +1003,7 @@ public class MainActivity extends Activity {
         new Thread(() -> {
             try {
                 final String body = Net.fetchText(h, p, fileName, 256 * 1024);
-                ui.post(() -> new AlertDialog.Builder(this)
+                ui.post(() -> new AlertDialog.Builder(this, dialogTheme())
                         .setTitle(fileName)
                         .setMessage(body)
                         .setPositiveButton("关闭", null)

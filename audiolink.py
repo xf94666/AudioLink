@@ -233,6 +233,8 @@ async def index(request: web.Request) -> web.Response:
 
 async def api_state(request: web.Request) -> web.Response:
     pump: AudioPump = request.app["pump"]
+    di = _dv(request.app)
+    dev = di["devices"].get(di["selected"] or "", {})
     return web.json_response(
         {
             "audio_active": pump.active,
@@ -240,8 +242,105 @@ async def api_state(request: web.Request) -> web.Response:
             "error": pump.error,
             "listeners": len(pump.clients),
             "inbox": str(request.app["inbox"]),
+            "pc": di["pc"],
+            "selected": di["selected"] or "",
+            "selected_name": dev.get("name", ""),
         }
     )
+
+
+# --------------------------------------------------------------------------- #
+# 设备台账：手机端定时上报「我是谁、走哪条链路」，电脑端据此列出附近设备并选择
+def _dv(app: web.Application) -> dict:
+    return app["devinfo"]
+
+
+def _prune_devices(app: web.Application) -> None:
+    di = _dv(app)
+    now = time.time()
+    for key, dev in list(di["devices"].items()):
+        if now - dev["ts"] > 30:
+            di["devices"].pop(key, None)
+            if di["selected"] == key:
+                di["selected"] = None
+
+
+async def api_hello(request: web.Request) -> web.Response:
+    """手机心跳：上报设备名 + 链路，返回电脑名与「是否被选中」。"""
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    ip = request.remote or ""
+    name = (data.get("name") or "").strip()[:40] or f"设备 {ip}"
+    link = (data.get("link") or "").strip()[:12]
+    if ip.startswith("127."):
+        link = "USB"
+    did = ip or name   # 用 IP 作主键，改名不会产生重复条目
+    app = request.app
+    di = _dv(app)
+    _prune_devices(app)
+    di["seq"] += 1
+    di["devices"][did] = {
+        "id": did, "name": name, "ip": ip, "link": link or "网络",
+        "ts": time.time(), "seq": di["seq"],
+    }
+    if di["selected"] is None:
+        di["selected"] = did   # 第一个出现的设备自动选中，省掉一步点击
+    return web.json_response(
+        {
+            "ok": True,
+            "pc": di["pc"],
+            "selected": di["selected"] == did,
+            "target": di["devices"].get(di["selected"], {}).get("name", ""),
+        }
+    )
+
+
+async def api_devices(request: web.Request) -> web.Response:
+    app = request.app
+    di = _dv(app)
+    _prune_devices(app)
+    items = sorted(di["devices"].values(), key=lambda d: -d["seq"])
+    now = time.time()
+    return web.json_response(
+        {
+            "pc": di["pc"],
+            "selected": di["selected"] or "",
+            "devices": [
+                {"id": d["id"], "name": d["name"], "ip": d["ip"],
+                 "link": d["link"], "age": int(now - d["ts"])}
+                for d in items
+            ],
+        }
+    )
+
+
+async def api_select(request: web.Request) -> web.Response:
+    try:
+        data = await request.json()
+    except Exception:
+        raise web.HTTPBadRequest(text="需要 JSON")
+    did = data.get("id") or ""
+    app = request.app
+    di = _dv(app)
+    _prune_devices(app)
+    if did and did not in di["devices"]:
+        raise web.HTTPNotFound(text="设备已离线")
+    di["selected"] = did or None
+    return web.json_response({"ok": True, "selected": di["selected"] or ""})
+
+
+async def api_pc_name(request: web.Request) -> web.Response:
+    try:
+        data = await request.json()
+    except Exception:
+        raise web.HTTPBadRequest(text="需要 JSON")
+    name = (data.get("name") or "").strip()[:40]
+    di = _dv(request.app)
+    if name:
+        di["pc"] = name
+    return web.json_response({"ok": True, "pc": di["pc"]})
 
 
 async def api_files(request: web.Request) -> web.Response:
@@ -394,6 +493,16 @@ textarea:focus{border-color:var(--acc)}
   <button class="ghost" id="theme" title="切换浅色 / 深色">◐</button></header>
 
 <div class="card">
+  <h2>附近的设备</h2>
+  <div class="row" style="justify-content:space-between;margin-bottom:2px">
+    <span class="mono" id="pcname">本机</span>
+    <button class="ghost" id="pcrename">改设备名</button>
+  </div>
+  <ul id="devs"></ul>
+  <div class="mono" id="devempty" style="margin-top:6px">正在搜索…打开手机 App 后会自动出现在这里</div>
+</div>
+
+<div class="card">
   <h2>电脑音频 → 耳机</h2>
   <div class="row" style="justify-content:space-between">
     <span class="mono"><span class="dot" id="adot"></span><span id="astat">未开始</span></span>
@@ -453,6 +562,59 @@ themeBtn.onclick = () => {
   localStorage.setItem('theme', next);
   paintTheme();
 };
+
+/* ---------------- 附近的设备 ---------------- */
+const esc = s => String(s == null ? '' : s).replace(/[&<>"]/g,
+  c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+$('#pcrename').onclick = async () => {
+  const cur = $('#pcname').dataset.name || '';
+  const v = prompt('这台电脑在手机端显示的名字', cur);
+  if (!v || v.trim() === '' || v === cur) return;
+  await fetch('/api/pcname', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: v.trim() })
+  });
+  loadDevices();
+};
+
+async function loadDevices() {
+  try {
+    const d = await (await fetch('/api/devices', { cache: 'no-store' })).json();
+    $('#pcname').textContent = '本机：' + d.pc;
+    $('#pcname').dataset.name = d.pc;
+    const ul = $('#devs');
+    ul.innerHTML = '';
+    (d.devices || []).forEach(dev => {
+      const on = dev.id === d.selected;
+      const li = document.createElement('li');
+      li.className = 'file';
+      li.innerHTML =
+        '<span class="dot ' + (on ? 'on' : '') + '"></span>' +
+        '<span class="nm">' + esc(dev.name) + '</span>' +
+        '<span class="badge">' + esc(dev.link) + '</span>' +
+        '<span class="sz" style="margin-left:8px">' + esc(dev.ip) + '</span>';
+      const btn = document.createElement('button');
+      btn.textContent = on ? '已连接' : '连接';
+      btn.className = on ? 'ghost' : 'primary';
+      btn.style.marginLeft = '8px';
+      btn.onclick = async () => {
+        await fetch('/api/select', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: dev.id })
+        });
+        loadDevices();
+      };
+      li.appendChild(btn);
+      ul.appendChild(li);
+    });
+    $('#devempty').style.display = (d.devices || []).length ? 'none' : 'block';
+  } catch (e) {
+    /* 服务重启瞬间会失败，下一次轮询自愈 */
+  }
+}
+loadDevices();
+setInterval(loadDevices, 2000);
 
 /* ---------------- 音频播放 ---------------- */
 let ctx = null, ws = null, gain = null, playHead = 0, recvBytes = 0, statTimer = 0, gotAudio = false;
@@ -797,8 +959,18 @@ async def run(args: argparse.Namespace) -> None:
     app["pump"] = pump
     app["inbox"] = inbox
     app["outbox"] = outbox
+    app["devinfo"] = {
+        "devices": {},
+        "seq": 0,
+        "selected": None,
+        "pc": (getattr(args, "name", "") or socket.gethostname())[:40],
+    }
     app.router.add_get("/", index)
     app.router.add_get("/api/state", api_state)
+    app.router.add_get("/api/devices", api_devices)
+    app.router.add_post("/api/hello", api_hello)
+    app.router.add_post("/api/select", api_select)
+    app.router.add_post("/api/pcname", api_pc_name)
     app.router.add_get("/api/files", api_files)
     app.router.add_post("/api/upload", api_upload)
     app.router.add_post("/api/text", api_text)
@@ -853,6 +1025,7 @@ def main() -> None:
     parser.add_argument("--dir", default=None, help="工作目录（默认脚本所在目录）")
     parser.add_argument("--open", action="store_true", help="启动后自动打开电脑端页面")
     parser.add_argument("--no-adb", action="store_true", help="不自动执行 adb reverse")
+    parser.add_argument("--name", default="", help="这台电脑在手机端显示的名字（默认取主机名）")
     args = parser.parse_args()
 
     try:

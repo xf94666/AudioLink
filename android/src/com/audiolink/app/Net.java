@@ -97,6 +97,29 @@ public class Net {
         return resp;
     }
 
+    /** 设备心跳：上报「我是谁 + 走哪条链路」，拿回电脑名与是否被选中。 */
+    public static JSONObject hello(String host, int port, String name, String link) throws Exception {
+        byte[] body = new JSONObject().put("name", name).put("link", link).toString().getBytes("UTF-8");
+        HttpURLConnection c = (HttpURLConnection) new URL("http://" + host + ":" + port + "/api/hello").openConnection();
+        c.setRequestMethod("POST");
+        c.setDoOutput(true);
+        c.setConnectTimeout(3000);
+        c.setReadTimeout(4000);
+        c.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+        c.setFixedLengthStreamingMode(body.length);
+        OutputStream os = c.getOutputStream();
+        os.write(body);
+        os.flush();
+        os.close();
+        int code = c.getResponseCode();
+        String resp = readAll(code >= 400 ? c.getErrorStream() : c.getInputStream());
+        c.disconnect();
+        if (code != 200) {
+            throw new IOException("HTTP " + code);
+        }
+        return new JSONObject(resp);
+    }
+
     /** 探测某地址是不是 AudioLink 服务端。 */
     public static boolean ping(String host, int port, int timeoutMs) {
         HttpURLConnection c = null;
