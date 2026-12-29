@@ -4,7 +4,7 @@
 $ErrorActionPreference = "Stop"
 
 $root = $PSScriptRoot
-$sdk = if ($env:ANDROID_HOME) { $env:ANDROID_HOME } else { "D:\Code\Develop\AndroidSdk" }
+$sdk = if ($env:ANDROID_HOME) { $env:ANDROID_HOME } else { Join-Path $env:LOCALAPPDATA "Android\Sdk" }
 $buildTools = Join-Path $sdk "build-tools\35.0.0"
 $androidJar = Join-Path $sdk "platforms\android-35\android.jar"
 
