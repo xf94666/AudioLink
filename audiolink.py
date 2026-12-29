@@ -9,15 +9,17 @@ Windows 端单文件服务；手机端零安装，用浏览器打开即可。
           经 WebSocket 推到手机浏览器播放，耳机里即可同时听到两边。
 
 用法:
-  python audiolink.py                 # 默认 0.0.0.0:8765
+  python audiolink.py                 # 默认 0.0.0.0:8765，终端里自动显示实时面板
   python audiolink.py --port 8899
-  python audiolink.py --open          # 启动后自动打开电脑端页面
+  python audiolink.py --plain         # 不开面板，按普通日志输出
+  python audiolink.py --open          # 启动后额外打开电脑端网页
 """
 from __future__ import annotations
 
 import argparse
 import asyncio
 import os
+import queue
 import re
 import shutil
 import socket
@@ -25,6 +27,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import deque
 from pathlib import Path
 from urllib.parse import quote, unquote
 
@@ -41,6 +44,135 @@ FRAME_MS = 20
 FRAMES_PER_CHUNK = SAMPLE_RATE * FRAME_MS // 1000          # 960
 BYTES_PER_CHUNK = FRAMES_PER_CHUNK * CHANNELS * 2         # 3840
 
+# 最近动态（TUI 面板显示；--plain 模式下同时打印到终端）
+LOG_LINES: deque[tuple[float, str]] = deque(maxlen=300)
+PLAIN_MODE = False
+
+
+def log(msg: str) -> None:
+    LOG_LINES.append((time.time(), msg))
+    if PLAIN_MODE:
+        print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
+
+
+def _is_local(remote: str) -> bool:
+    return not remote or remote.startswith("127.") or remote in ("::1", "localhost")
+
+
+class WinVolume:
+    """Windows 默认输出设备的静音控制（Core Audio IAudioEndpointVolume）。
+
+    实测（本机）：把输出设备全局静音后，WASAPI loopback 仍能抓到完整的系统声音，
+    因此可以让电脑本地不出声、声音继续转发给手机。
+    """
+
+    _CLSID_ENUM = "BCDE0395-E52F-467C-8E3D-C4579291692E"
+    _IID_ENUM = "A95664D2-9614-4F35-A746-DE8DB63617E6"
+    _IID_VOL = "5CDF2C82-841E-4546-9722-0CF74078229A"
+
+    def __init__(self) -> None:
+        self.ok = False
+        self._vol = None
+        self._keep = []
+        if sys.platform != "win32":
+            return
+        try:
+            import ctypes
+            import uuid
+            from ctypes import wintypes
+
+            self._ct = ctypes
+            ole32 = ctypes.windll.ole32
+
+            class GUID(ctypes.Structure):
+                _fields_ = [("Data1", wintypes.DWORD), ("Data2", wintypes.WORD),
+                            ("Data3", wintypes.WORD), ("Data4", ctypes.c_ubyte * 8)]
+
+            def guid(s):
+                b = uuid.UUID(s).bytes_le
+                g = GUID()
+                g.Data1 = int.from_bytes(b[0:4], "little")
+                g.Data2 = int.from_bytes(b[4:6], "little")
+                g.Data3 = int.from_bytes(b[6:8], "little")
+                for i in range(8):
+                    g.Data4[i] = b[8 + i]
+                return g
+
+            ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, wintypes.DWORD]
+            ole32.CoInitializeEx.restype = ctypes.c_long
+            ole32.CoInitializeEx(None, 0)
+            ole32.CoCreateInstance.argtypes = [ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD,
+                                               ctypes.c_void_p, ctypes.c_void_p]
+            ole32.CoCreateInstance.restype = ctypes.c_long
+
+            clsid = guid(self._CLSID_ENUM)
+            iid_enum = guid(self._IID_ENUM)
+            iid_vol = guid(self._IID_VOL)
+            en = ctypes.c_void_p()
+            if ole32.CoCreateInstance(ctypes.byref(clsid), None, 0x17,
+                                      ctypes.byref(iid_enum), ctypes.byref(en)) != 0:
+                return
+            dev = ctypes.c_void_p()
+            if self._vcall(en, 4, ctypes.c_long,
+                           [ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)],
+                           0, 0, ctypes.byref(dev)) != 0:
+                return
+            vol = ctypes.c_void_p()
+            if self._vcall(dev, 3, ctypes.c_long,
+                           [ctypes.POINTER(GUID), wintypes.DWORD, ctypes.c_void_p,
+                            ctypes.POINTER(ctypes.c_void_p)],
+                           ctypes.byref(iid_vol), 0x17, None, ctypes.byref(vol)) != 0:
+                return
+            self._keep = [clsid, iid_enum, iid_vol, en, dev]
+            self._vol = vol
+            self.ok = True
+        except Exception:
+            self.ok = False
+
+    def _vcall(self, ptr, index, restype, argtypes, *args):
+        ct = self._ct
+        vtbl = ct.cast(ptr, ct.POINTER(ct.c_void_p))[0]
+        fn = ct.WINFUNCTYPE(restype, ct.c_void_p, *argtypes)(
+            ct.cast(vtbl, ct.POINTER(ct.c_void_p))[index])
+        return fn(ptr, *args)
+
+    def get_mute(self) -> bool | None:
+        if not self.ok:
+            return None
+        try:
+            ct = self._ct
+            b = ct.c_int()
+            self._vcall(self._vol, 15, ct.c_long, [ct.POINTER(ct.c_int)], ct.byref(b))
+            return bool(b.value)
+        except Exception:
+            return None
+
+    def set_mute(self, on: bool) -> bool:
+        if not self.ok:
+            return False
+        try:
+            ct = self._ct
+            hr = self._vcall(self._vol, 14, ct.c_long, [ct.c_int, ct.c_void_p],
+                             1 if on else 0, None)
+            return hr == 0
+        except Exception:
+            return False
+
+
+def auto_mute_pc(app: web.Application) -> None:
+    """手机连上来的第一刻自动静音电脑；退出时不恢复原来的静音状态。"""
+    st = app.get("automute")
+    vol = app.get("vol")
+    if not st or not vol or not st["enabled"] or st["done"] or not vol.ok:
+        return
+    st["done"] = True
+    if vol.get_mute() is True:
+        log("电脑已经是静音状态，声音仍会转发到手机")
+    elif vol.set_mute(True):
+        log("已自动静音电脑：本地扬声器不出声，声音仍转发到手机（退出不会恢复）")
+    else:
+        log("自动静音电脑失败：请手动点任务栏的静音按钮")
+
 
 # --------------------------------------------------------------------------- #
 # 音频抓取：WASAPI loopback -> 20ms 一帧的 s16le PCM
@@ -48,12 +180,16 @@ BYTES_PER_CHUNK = FRAMES_PER_CHUNK * CHANNELS * 2         # 3840
 class AudioPump:
     """后台线程抓系统输出，帧丢进 asyncio 队列，由广播协程分发给各手机连接。"""
 
-    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+    def __init__(self, loop: asyncio.AbstractEventLoop, frame_ms: int = 10) -> None:
         self.loop = loop
-        self.queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=8)
+        self.frame_ms = frame_ms
+        self.queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=2)
         self.clients: dict[web.WebSocketResponse, asyncio.Queue] = {}
+        self.remotes: dict[web.WebSocketResponse, str] = {}
         self.device = ""
         self.error = ""
+        self.frames = 0
+        self.bytes = 0
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -73,6 +209,22 @@ class AudioPump:
         self._stop.clear()
         self._thread = threading.Thread(target=self._capture, name="audiolink-capture", daemon=True)
         self._thread.start()
+
+    def set_frame_ms(self, ms: int) -> None:
+        ms = 10 if ms <= 15 else 20
+        if ms == self.frame_ms:
+            return
+        was_active = self.active
+        self.frame_ms = ms
+        try:
+            self.queue.maxsize = max(1, int(20 / ms))
+        except Exception:
+            pass
+        if was_active:
+            self.stop()
+            if self._thread:
+                self._thread.join(timeout=1.5)
+            self.ensure_started()
 
     def stop(self) -> None:
         self._stop.set()
@@ -109,11 +261,18 @@ class AudioPump:
                 raise RuntimeError(f"找不到 {speaker.name} 的 loopback 输入")
             self.device = mic.name
 
-            with mic.recorder(samplerate=SAMPLE_RATE, channels=CHANNELS, blocksize=1024) as rec:
-                while not self._stop.is_set():
-                    data = rec.record(numframes=FRAMES_PER_CHUNK)
-                    pcm = self._to_pcm(data, np)
-                    self._push(pcm)
+            while not self._stop.is_set():
+                ms = self.frame_ms
+                frames = max(80, SAMPLE_RATE * ms // 1000)
+                nbytes = frames * CHANNELS * 2
+                with mic.recorder(samplerate=SAMPLE_RATE, channels=CHANNELS,
+                                  blocksize=min(1024, frames)) as rec:
+                    while not self._stop.is_set():
+                        if self.frame_ms != ms:
+                            break
+                        data = rec.record(numframes=frames)
+                        pcm = self._to_pcm(data, np, nbytes)
+                        self._push(pcm)
         except Exception as exc:  # 设备被占用/切换输出设备时会走到这里
             self.error = f"{type(exc).__name__}: {exc}"
             self.device = ""
@@ -128,9 +287,9 @@ class AudioPump:
                     pass
 
     @staticmethod
-    def _to_pcm(data, np) -> bytes:
+    def _to_pcm(data, np, nbytes: int = BYTES_PER_CHUNK) -> bytes:
         if data is None or len(data) == 0:
-            return b"\x00" * BYTES_PER_CHUNK
+            return b"\x00" * nbytes
         data = np.nan_to_num(np.asarray(data, dtype=np.float32))
         if data.ndim == 1:
             data = np.column_stack([data, data])
@@ -139,11 +298,14 @@ class AudioPump:
         elif data.shape[1] > 2:
             data = data[:, :2]
         pcm = (np.clip(data, -1.0, 1.0) * 32767).astype("<i2").tobytes()
-        if len(pcm) < BYTES_PER_CHUNK:
-            pcm += b"\x00" * (BYTES_PER_CHUNK - len(pcm))
-        return pcm[:BYTES_PER_CHUNK]
+        if len(pcm) < nbytes:
+            pcm += b"\x00" * (nbytes - len(pcm))
+        return pcm[:nbytes]
 
     def _push(self, pcm: bytes) -> None:
+        self.frames += 1
+        self.bytes += len(pcm)
+
         def put() -> None:
             if self.queue.full():
                 try:
@@ -161,10 +323,15 @@ class AudioPump:
             pass
 
 
-async def broadcast_loop(pump: AudioPump) -> None:
+async def broadcast_loop(app: web.Application, pump: AudioPump) -> None:
     while True:
         pcm = await pump.queue.get()
-        for q in list(pump.clients.values()):
+        selected = _dv(app)["selected"]
+        for ws, q in list(pump.clients.items()):
+            remote = pump.remotes.get(ws, "")
+            # 电脑端选了某台设备后，只给它（和本机页面）发音频
+            if selected and not _is_local(remote) and remote != selected:
+                continue
             if q.full():
                 try:
                     q.get_nowait()
@@ -183,6 +350,129 @@ async def ws_pump(ws: web.WebSocketResponse, q: asyncio.Queue) -> None:
             await ws.send_bytes(pcm)
     except (asyncio.CancelledError, ConnectionResetError, RuntimeError):
         pass
+
+
+# --------------------------------------------------------------------------- #
+# 反向音频：手机推上来的 PCM -> 电脑扬声器
+# --------------------------------------------------------------------------- #
+class AudioSink:
+    """把手机侧推上来的 20ms PCM 帧写进默认扬声器。
+
+    队列满时丢最旧的一帧：宁可听出一次轻微跳音，也不要越攒越长的延迟。
+    """
+
+    def __init__(self) -> None:
+        self.queue: queue.Queue[bytes] = queue.Queue(maxsize=2)
+        self.device = ""
+        self.error = ""
+        self.frames = 0
+        self.bytes = 0
+        self.level = 0
+        self.last_ts = 0.0
+        self.starts = 0
+        self.stops = 0
+        self.reason = ""
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+
+    @property
+    def active(self) -> bool:
+        return bool(self._thread and self._thread.is_alive())
+
+    def push(self, pcm: bytes) -> None:
+        self.last_ts = time.time()
+        if not self.active:
+            self.start()
+        if self.queue.full():
+            try:
+                self.queue.get_nowait()
+            except queue.Empty:
+                pass
+        try:
+            self.queue.put_nowait(pcm)
+        except queue.Full:
+            pass
+
+    def start(self) -> None:
+        with self._lock:
+            if self._thread and self._thread.is_alive():
+                if not self._stop.is_set():
+                    return
+                self._thread.join(timeout=1.5)
+                if self._thread.is_alive():
+                    return
+            self.error = ""
+            self.frames = 0
+            self.bytes = 0
+            self.level = 0
+            self.starts += 1
+            self._stop.clear()
+            self._thread = threading.Thread(target=self._play, name="audiolink-sink", daemon=True)
+            self._thread.start()
+            log(f"手机→电脑 播放线程启动 #{self.starts}")
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def _play(self) -> None:
+        com_owned = False
+        try:
+            if sys.platform == "win32":
+                import ctypes
+
+                com_owned = ctypes.windll.ole32.CoInitializeEx(None, 0) == 0
+
+            import numpy as np
+
+            if _sc is None:
+                raise RuntimeError("未安装 soundcard，无法播放手机音频")
+            speaker = _sc.default_speaker()
+            self.device = speaker.name
+            # 播放端固定按 10ms 切片写入，兼容手机端发来的 10ms / 20ms 帧
+            play_frames = SAMPLE_RATE * 10 // 1000
+            with speaker.player(samplerate=SAMPLE_RATE, channels=CHANNELS,
+                                blocksize=play_frames) as player:
+                while not self._stop.is_set():
+                    try:
+                        pcm = self.queue.get(timeout=0.2)
+                    except queue.Empty:
+                        # 手机端异常退出（没发关闭帧）时，5 秒后自动收摊，避免线程常驻
+                        if self.frames and time.time() - self.last_ts > 5:
+                            self.reason = "空闲 5 秒自动停止"
+                            break
+                        continue
+                    arr = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
+                    step = play_frames * CHANNELS
+                    if arr.size % step:
+                        arr = np.pad(arr, (0, step - (arr.size % step)))
+                    for off in range(0, arr.size, step):
+                        chunk = arr[off:off + step].reshape(-1, CHANNELS)
+                        try:
+                            player.play(chunk)
+                        except Exception as exc:
+                            # 输出设备瞬断（切设备/驱动抖动）不该让整条链路停掉
+                            self.reason = f"播放异常: {exc}"
+                            time.sleep(0.2)
+                            break
+                        self.frames += 1
+                        self.level = int(min(100, float(np.abs(chunk).max()) * 100))
+                    self.bytes += len(pcm)
+        except Exception as exc:
+            self.error = f"{type(exc).__name__}: {exc}"
+            self.reason = self.error
+            self.device = ""
+        finally:
+            self.stops += 1
+            log(f"手机→电脑 播放线程退出 #{self.stops}: {self.reason or '停止'}")
+            self._stop.set()
+            if com_owned:
+                try:
+                    import ctypes
+
+                    ctypes.windll.ole32.CoUninitialize()
+                except Exception:
+                    pass
 
 
 # --------------------------------------------------------------------------- #
@@ -233,6 +523,7 @@ async def index(request: web.Request) -> web.Response:
 
 async def api_state(request: web.Request) -> web.Response:
     pump: AudioPump = request.app["pump"]
+    sink: AudioSink = request.app["sink"]
     di = _dv(request.app)
     dev = di["devices"].get(di["selected"] or "", {})
     return web.json_response(
@@ -245,6 +536,18 @@ async def api_state(request: web.Request) -> web.Response:
             "pc": di["pc"],
             "selected": di["selected"] or "",
             "selected_name": dev.get("name", ""),
+            "uplink_active": sink.active,
+            "uplink_frames": sink.frames,
+            "uplink_bytes": sink.bytes,
+            "uplink_level": sink.level,
+            "uplink_device": sink.device,
+            "uplink_error": sink.error,
+            "uplink_starts": sink.starts,
+            "uplink_stops": sink.stops,
+            "uplink_reason": sink.reason,
+            "pc_muted": request.app["vol"].get_mute(),
+            "frame_ms": pump.frame_ms,
+            "audio_mode": "low" if pump.frame_ms <= 15 else "standard",
         }
     )
 
@@ -259,10 +562,35 @@ def _prune_devices(app: web.Application) -> None:
     di = _dv(app)
     now = time.time()
     for key, dev in list(di["devices"].items()):
-        if now - dev["ts"] > 30:
+        if now - dev["ts"] > 15:
             di["devices"].pop(key, None)
+            log(f"设备离线: {dev['name']} ({dev['ip']})")
             if di["selected"] == key:
                 di["selected"] = None
+
+
+async def _close_uplinks(app: web.Application, keep_remote: str | None) -> None:
+    """选中的设备变了：把不再被选中的手机上行连接断开。"""
+    for ws, remote in list(app["uplinks"].items()):
+        if keep_remote is None or (not _is_local(remote) and remote != keep_remote):
+            try:
+                await ws.close(code=1008, message=b"selected changed")
+            except Exception:
+                pass
+
+
+async def select_device(app: web.Application, did: str | None) -> None:
+    di = _dv(app)
+    did = did or None
+    if di["selected"] == did:
+        return
+    di["selected"] = did
+    await _close_uplinks(app, did)
+    if did:
+        dev = di["devices"].get(did, {})
+        log(f"已选择设备: {dev.get('name', did)} ({dev.get('ip', '')}) —— 电脑音频只发给它，也只收它的上行音频")
+    else:
+        log("已取消选择设备（音频发给所有已连接设备）")
 
 
 async def api_hello(request: web.Request) -> web.Response:
@@ -280,13 +608,22 @@ async def api_hello(request: web.Request) -> web.Response:
     app = request.app
     di = _dv(app)
     _prune_devices(app)
+    is_new = did not in di["devices"]
     di["seq"] += 1
     di["devices"][did] = {
         "id": did, "name": name, "ip": ip, "link": link or "网络",
         "ts": time.time(), "seq": di["seq"],
     }
-    if di["selected"] is None:
-        di["selected"] = did   # 第一个出现的设备自动选中，省掉一步点击
+    if is_new:
+        log(f"设备上线: {name} · {link or '网络'} · {ip}")
+    sel = di["selected"]
+    if sel is None:
+        di["selected"] = did   # 第一个出现的设备自动选中，省掉一步操作
+    elif sel != did and di["devices"].get(sel, {}).get("name", "") == name:
+        # 同一台手机换了链路（USB <-> WiFi）：选中状态自动跟随，避免误判“未选中”
+        di["selected"] = did
+    if not _is_local(ip):
+        auto_mute_pc(app)
     return web.json_response(
         {
             "ok": True,
@@ -327,8 +664,29 @@ async def api_select(request: web.Request) -> web.Response:
     _prune_devices(app)
     if did and did not in di["devices"]:
         raise web.HTTPNotFound(text="设备已离线")
-    di["selected"] = did or None
+    await select_device(app, did)
     return web.json_response({"ok": True, "selected": di["selected"] or ""})
+
+
+async def api_mode(request: web.Request) -> web.Response:
+    """切换电脑端音频模式：low=10ms 超低延迟（默认），standard=20ms 标准。"""
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    mode = str(data.get("mode", "")).strip().lower()
+    if mode in ("low", "10", "10ms", "lowlat"):
+        ms = 10
+    elif mode in ("standard", "std", "20", "20ms"):
+        ms = 20
+    else:
+        return web.json_response({"ok": False, "error": "mode 必须是 low 或 standard"}, status=400)
+    pump: AudioPump = request.app["pump"]
+    pump.set_frame_ms(ms)
+    _dv(app := request.app)["audio_mode"] = mode
+    log(f"电脑端音频模式切换: {'低延迟 10ms' if ms == 10 else '标准 20ms'}（{ms}ms/帧）")
+    return web.json_response({"ok": True, "frame_ms": pump.frame_ms,
+                              "audio_mode": "low" if pump.frame_ms <= 15 else "standard"})
 
 
 async def api_pc_name(request: web.Request) -> web.Response:
@@ -340,6 +698,7 @@ async def api_pc_name(request: web.Request) -> web.Response:
     di = _dv(request.app)
     if name:
         di["pc"] = name
+        log(f"电脑改名: {name}")
     return web.json_response({"ok": True, "pc": di["pc"]})
 
 
@@ -377,6 +736,7 @@ async def api_upload(request: web.Request) -> web.Response:
                 fh.write(chunk)
                 size += len(chunk)
         saved.append({"name": dest.name, "size": size, "path": str(dest)})
+        log(f"收到文件: {dest.name} ({size / 1024:.1f} KB) 来自 {request.remote}")
     return web.json_response({"ok": True, "saved": saved})
 
 
@@ -392,6 +752,8 @@ async def api_text(request: web.Request) -> web.Response:
     folder: Path = request.app["outbox"] if data.get("target") == "outbox" else request.app["inbox"]
     dest = unique_path(folder, f"文本-{time.strftime('%Y%m%d-%H%M%S')}.txt")
     dest.write_text(text, encoding="utf-8")
+    where = "发给手机" if folder is request.app["outbox"] else "手机上传"
+    log(f"收到文本 → {where}/{dest.name} ({len(text)} 字) 来自 {request.remote}")
     return web.json_response({"ok": True, "name": dest.name, "size": dest.stat().st_size})
 
 
@@ -407,12 +769,18 @@ async def download(request: web.Request) -> web.StreamResponse:
 
 async def ws_audio(request: web.Request) -> web.WebSocketResponse:
     pump: AudioPump = request.app["pump"]
+    remote = request.remote or ""
     ws = web.WebSocketResponse(heartbeat=20)
     await ws.prepare(request)
 
-    q: asyncio.Queue = asyncio.Queue(maxsize=6)
+    q: asyncio.Queue = asyncio.Queue(maxsize=2)
     pump.clients[ws] = q
+    pump.remotes[ws] = remote
     pump.ensure_started()
+    if not _is_local(remote):
+        auto_mute_pc(request.app)
+    start_note = "本机页面" if _is_local(remote) else remote
+    log(f"开始收听电脑声音: {start_note}")
     sender = asyncio.create_task(ws_pump(ws, q))
     try:
         async for msg in ws:
@@ -425,8 +793,42 @@ async def ws_audio(request: web.Request) -> web.WebSocketResponse:
         except (asyncio.CancelledError, Exception):
             pass
         pump.clients.pop(ws, None)
+        pump.remotes.pop(ws, None)
+        log(f"停止收听: {remote}")
         if not pump.clients:
             pump.stop()
+    return ws
+
+
+async def ws_uplink(request: web.Request) -> web.WebSocketResponse:
+    """手机 -> 电脑：只收二进制 PCM，交给 AudioSink 用扬声器放出来。
+
+    电脑端选中某台设备后，只接受这台设备推上来的声音。
+    """
+    app = request.app
+    sink: AudioSink = app["sink"]
+    remote = request.remote or ""
+    di = _dv(app)
+    _prune_devices(app)
+    selected = di["selected"]
+    if selected and not _is_local(remote) and remote != selected:
+        target = di["devices"].get(selected, {}).get("name", selected)
+        log(f"拒绝上行音频: {remote}（当前选中 {target}）")
+        raise web.HTTPForbidden(text="电脑端未选中这台设备")
+    ws = web.WebSocketResponse(heartbeat=10, max_msg_size=1 << 20)
+    await ws.prepare(request)
+    app["uplinks"][ws] = remote
+    log(f"手机音频 → 电脑: {remote} 连入")
+    try:
+        async for msg in ws:
+            if msg.type == WSMsgType.BINARY:
+                sink.push(msg.data)
+            elif msg.type == WSMsgType.ERROR:
+                break
+    finally:
+        app["uplinks"].pop(ws, None)
+        log(f"手机音频 → 电脑: {remote} 断开 code={ws.close_code}")
+        sink.stop()   # 连接断了就收摊；再来数据会自动重启
     return ws
 
 
@@ -438,63 +840,93 @@ PAGE = r"""<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="theme-color" content="#0f1115">
+<meta name="theme-color" content="#0b0d12">
 <title>AudioLink</title>
 <script>
-/* 先定主题再渲染，避免闪白/闪黑 */
 (function () {
-  var t = localStorage.getItem('theme');
-  if (!t) t = matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
-  document.documentElement.dataset.theme = t;
+  var m = localStorage.getItem('theme') || 'auto';
+  var dark = m === 'dark' || (m === 'auto' && matchMedia('(prefers-color-scheme: dark)').matches);
+  document.documentElement.dataset.theme = dark ? 'dark' : 'light';
 })();
 </script>
 <style>
-:root{--bg:#0f1115;--card:#171a21;--line:#242a35;--txt:#e8ecf3;--dim:#8c97a8;--acc:#4f8cff;
- --ok:#39d98a;--warn:#ffb648;--soft:#232a36;--dash:#2f3746;--hot:#141c2b;--sep:#1d222c;--chip:#1e2430}
-html[data-theme=light]{--bg:#f4f6fa;--card:#ffffff;--line:#e3e8f1;--txt:#151a22;--dim:#65707e;
- --acc:#2f6fe4;--ok:#0f9d63;--warn:#b87400;--soft:#eef2f8;--dash:#ccd5e2;--hot:#e9f0fd;--sep:#e8edf4;--chip:#e9eef6}
+:root{--bg:#0b0d12;--bg2:#111722;--card:#141a24;--line:#232c3b;--txt:#eef2f8;--dim:#8a96a8;
+ --acc:#5b8def;--acc2:#7aa5ff;--ok:#3ddc97;--warn:#f6b54b;--err:#f26b63;--soft:#1e2735;--chip:#1c2534}
+html[data-theme=light]{--bg:#eef2f8;--bg2:#f7f9fc;--card:#ffffff;--line:#e4e9f2;--txt:#10151d;--dim:#6b7688;
+ --acc:#2f6be8;--acc2:#4d84f2;--ok:#0fa66b;--warn:#b87908;--err:#d24a42;--soft:#eef2f8;--chip:#e9eef6}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
-body{margin:0 auto;padding:16px 14px 40px;max-width:640px;background:var(--bg);color:var(--txt);
- font:15px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,"Noto Sans SC",sans-serif;
- transition:background .18s,color .18s}
-header{display:flex;align-items:center;gap:8px;margin:4px 0 16px}
-h1{font-size:18px;margin:0;font-weight:600;letter-spacing:.3px}
-.badge{font-size:11px;padding:2px 8px;border-radius:999px;background:var(--chip);color:var(--dim)}
+body{margin:0;min-height:100vh;background:linear-gradient(180deg,var(--bg),var(--bg2) 65%);color:var(--txt);
+ font:15px/1.55 system-ui,-apple-system,"Segoe UI",Roboto,"PingFang SC","Noto Sans SC",sans-serif}
+.wrap{max-width:720px;margin:0 auto;padding:22px 16px 46px}
+header{display:flex;align-items:center;gap:11px;margin:2px 0 18px}
+.logo{width:36px;height:36px;border-radius:12px;display:grid;place-items:center;color:#fff;font-weight:800;
+ font-size:16px;background:linear-gradient(135deg,var(--acc),#8f7bff);box-shadow:0 6px 16px rgba(70,110,230,.35)}
+h1{font-size:20px;margin:0;font-weight:700;letter-spacing:.2px;line-height:1.2}
+.badge{font-size:11px;padding:3px 9px;border-radius:999px;background:var(--chip);color:var(--dim)}
 .badge.grow{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px;margin-bottom:14px}
-.card h2{font-size:13px;margin:0 0 10px;color:var(--dim);font-weight:600;letter-spacing:.5px}
-button{font:inherit;border:0;border-radius:10px;padding:10px 14px;background:var(--soft);color:var(--txt);cursor:pointer}
-button.primary{background:var(--acc);color:#fff;font-weight:600}
-button.ghost{background:transparent;color:var(--dim);padding:8px 10px}
-button:disabled{opacity:.45}
+.iconbtn{margin-left:auto;width:36px;height:36px;border-radius:12px;background:var(--card);border:1px solid var(--line);
+ color:var(--dim);display:grid;place-items:center;font-size:16px;padding:0}
+.themebtn{width:auto;min-width:36px;padding:0 10px;font-size:12px;white-space:nowrap}
+.grid{display:grid;grid-template-columns:1fr;gap:14px}
+@media(min-width:660px){.grid.two{grid-template-columns:1fr 1fr}}
+.card{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:16px 16px 15px;
+ box-shadow:0 10px 28px rgba(0,0,0,.12);margin:0}
+.card h2{font-size:12px;margin:0 0 12px;color:var(--dim);font-weight:600;letter-spacing:.08em;
+ display:flex;align-items:center;gap:7px}
+.card h2::before{content:"";width:3px;height:12px;border-radius:2px;background:var(--acc);display:inline-block}
+button{font:inherit;border:0;border-radius:12px;padding:10px 14px;background:var(--soft);color:var(--txt);
+ cursor:pointer;transition:transform .08s,filter .15s,background .15s,color .15s}
+button:active{transform:scale(.97)}
+button.primary{background:linear-gradient(135deg,var(--acc),var(--acc2));color:#fff;font-weight:600;
+ box-shadow:0 4px 14px rgba(60,110,230,.28)}
+button.primary:hover{filter:brightness(1.06)}
+button.ghost{background:transparent;color:var(--dim);padding:7px 10px}
+button.ghost:hover{color:var(--txt)}
+button:disabled{opacity:.45;cursor:default}
 .row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
-.drop{border:1.5px dashed var(--dash);border-radius:12px;padding:22px 12px;text-align:center;color:var(--dim);transition:.15s}
-.drop.hot{border-color:var(--acc);background:var(--hot)}
-ul{list-style:none;margin:0;padding:0}
-li.file{display:flex;align-items:center;gap:10px;padding:9px 0;border-bottom:1px solid var(--sep)}
-li.file:last-child{border-bottom:0}
-li.file .nm{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-li.file .sz{color:var(--dim);font-size:12px;flex:none}
-a.dl{color:var(--acc);text-decoration:none;font-size:13px;flex:none}
-.dot{width:8px;height:8px;border-radius:50%;background:var(--dash);display:inline-block;margin-right:6px}
-.dot.on{background:var(--ok);box-shadow:0 0 8px var(--ok)}
-.dot.warn{background:var(--warn)}
+.row.between{justify-content:space-between}
+.status{display:inline-flex;align-items:center;gap:8px;font-size:13px;color:var(--dim)}
+.dot{width:8px;height:8px;border-radius:50%;background:#3a4353;display:inline-block;flex:none}
+.dot.on{background:var(--ok);box-shadow:0 0 0 4px rgba(61,220,151,.16)}
+.dot.warn{background:var(--warn);box-shadow:0 0 0 4px rgba(246,181,75,.16)}
 .mono{font-variant-numeric:tabular-nums;color:var(--dim);font-size:12px}
-input[type=range]{width:100%;accent-color:var(--acc)}
-textarea{width:100%;min-height:86px;resize:vertical;font:inherit;color:var(--txt);background:var(--bg);
- border:1px solid var(--line);border-radius:10px;padding:10px 12px;outline:none}
+.note{color:var(--dim);font-size:12px;line-height:1.6}
+.drop{border:1.5px dashed var(--line);border-radius:14px;padding:24px 12px;text-align:center;color:var(--dim);
+ font-size:13px;transition:.15s;background:transparent;cursor:pointer}
+.drop:hover{border-color:var(--acc);color:var(--txt)}
+.drop.hot{border-color:var(--acc);background:color-mix(in srgb,var(--acc) 12%,transparent);color:var(--txt)}
+ul{list-style:none;margin:0;padding:0}
+li.file{display:flex;align-items:center;gap:10px;padding:10px 0;border-bottom:1px solid var(--line)}
+li.file:last-child{border-bottom:0;padding-bottom:2px}
+li.file .nm{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:14px}
+li.file .sz{color:var(--dim);font-size:12px;flex:none}
+a.dl{color:var(--acc);text-decoration:none;font-size:13px;font-weight:600;flex:none;
+ padding:6px 11px;border-radius:9px;background:var(--soft)}
+input[type=range]{width:100%;accent-color:var(--acc);outline:none}
+textarea{width:100%;min-height:84px;resize:vertical;font:inherit;font-size:14px;color:var(--txt);background:var(--bg2);
+ border:1px solid var(--line);border-radius:12px;padding:10px 12px;outline:none;transition:border-color .15s}
 textarea:focus{border-color:var(--acc)}
-.prog{height:4px;background:var(--soft);border-radius:2px;overflow:hidden;margin-top:10px;display:none}
-.prog i{display:block;height:100%;width:0;background:var(--acc);transition:width .12s}
+.modebtn{padding:5px 10px;border-radius:9px;border:1px solid var(--line);background:transparent;color:var(--dim);font-size:12px}
+.modebtn.on{background:var(--soft);color:var(--acc);border-color:var(--acc);font-weight:600}
+.prog{height:5px;background:var(--soft);border-radius:3px;overflow:hidden;margin-top:10px;display:none}
+.prog i{display:block;height:100%;width:0;border-radius:3px;background:linear-gradient(90deg,var(--acc),var(--acc2));transition:width .12s}
+.foot{text-align:center;color:var(--dim);font-size:11px;margin-top:20px;opacity:.75}
 </style>
 </head>
 <body>
-<header><h1>AudioLink</h1><span class="badge" id="host"></span>
-  <button class="ghost" id="theme" title="切换浅色 / 深色">◐</button></header>
+<div class="wrap">
+<header>
+  <div class="logo">A</div>
+  <div style="min-width:0">
+    <h1>AudioLink</h1>
+    <div class="mono" id="host"></div>
+  </div>
+  <button class="iconbtn themebtn" id="theme" title="切换主题：跟随系统 / 浅色 / 深色">◐ 跟随系统</button>
+</header>
 
-<div class="card">
+<div class="card" style="margin-bottom:14px">
   <h2>附近的设备</h2>
-  <div class="row" style="justify-content:space-between;margin-bottom:2px">
+  <div class="row between" style="margin-bottom:4px">
     <span class="mono" id="pcname">本机</span>
     <button class="ghost" id="pcrename">改设备名</button>
   </div>
@@ -502,65 +934,87 @@ textarea:focus{border-color:var(--acc)}
   <div class="mono" id="devempty" style="margin-top:6px">正在搜索…打开手机 App 后会自动出现在这里</div>
 </div>
 
-<div class="card">
-  <h2>电脑音频 → 耳机</h2>
-  <div class="row" style="justify-content:space-between">
-    <span class="mono"><span class="dot" id="adot"></span><span id="astat">未开始</span></span>
-    <button class="primary" id="abtn">▶ 开始收听</button>
+<div class="grid two" style="margin-bottom:14px">
+  <div class="card">
+    <h2>电脑音频 → 耳机</h2>
+    <div class="row between">
+      <span class="status"><span class="dot" id="adot"></span><span id="astat">未开始</span></span>
+      <button class="primary" id="abtn">▶ 开始收听</button>
+    </div>
+    <div class="row" style="margin-top:14px">
+      <span class="mono" style="flex:none">音量</span>
+      <input type="range" id="vol" min="0" max="100" value="80">
+    </div>
+    <div class="row" style="margin-top:10px;gap:8px">
+      <span class="mono" style="flex:none">音频模式</span>
+      <button class="modebtn on" data-mode="low" id="m_low">低延迟 10ms</button>
+      <button class="modebtn" data-mode="standard" id="m_std">标准 20ms</button>
+    </div>
+    <div class="mono" id="ainfo" style="margin-top:8px"></div>
+    <div class="note" style="margin-top:8px">保持本页在前台、屏幕常亮；熄屏后浏览器会暂停音频。</div>
   </div>
-  <div class="row" style="margin-top:12px">
-    <span class="mono" style="flex:none">音量</span>
-    <input type="range" id="vol" min="0" max="100" value="80">
+  <div class="card">
+    <h2>手机音频 → 电脑</h2>
+    <div class="row between">
+      <span class="status"><span class="dot" id="udot"></span><span id="ustat">未开始</span></span>
+      <span class="mono" id="uinfo"></span>
+    </div>
+    <div class="note" style="margin-top:10px">在手机 App 里点「让电脑听手机」并允许投音，手机正在播放的声音就会从这台电脑的扬声器出来。</div>
   </div>
-  <div class="mono" id="ainfo" style="margin-top:8px"></div>
-  <div class="mono" style="margin-top:8px;color:var(--dim)">使用中请保持本页在前台、屏幕常亮；熄屏后浏览器会暂停音频。</div>
+</div>
+
+<div class="grid two" style="margin-bottom:14px">
+  <div class="card">
+    <h2>发文本到手机</h2>
+    <textarea id="txt" placeholder="输入或粘贴文本，发送后会变成 .txt 出现在手机的「电脑里的文件」里"></textarea>
+    <div class="row between" style="margin-top:10px">
+      <span class="mono" id="tstat"></span>
+      <button class="primary" id="tsend">发送到手机</button>
+    </div>
+  </div>
+  <div class="card">
+    <h2>发送文件到电脑</h2>
+    <div class="drop" id="drop">点这里选择文件，或把文件拖进来</div>
+    <input type="file" id="file" multiple hidden>
+    <div class="prog" id="pbox"><i id="pbar"></i></div>
+    <div class="mono" id="upstat" style="margin-top:10px"></div>
+  </div>
 </div>
 
 <div class="card">
-  <h2>发文本到手机</h2>
-  <textarea id="txt" placeholder="输入或粘贴文本，点发送后会变成 .txt 出现在手机的「电脑里的文件」里"></textarea>
-  <div class="row" style="margin-top:10px;justify-content:space-between">
-    <span class="mono" id="tstat"></span>
-    <button class="primary" id="tsend">发送到手机</button>
-  </div>
-</div>
-
-<div class="card">
-  <h2>发送文件到电脑</h2>
-  <div class="drop" id="drop">点这里选择文件，或把文件拖进来</div>
-  <input type="file" id="file" multiple hidden>
-  <div class="prog" id="pbox"><i id="pbar"></i></div>
-  <div class="mono" id="upstat" style="margin-top:10px"></div>
-</div>
-
-<div class="card">
-  <h2>电脑里的文件（点一下下载）</h2>
-  <div class="row" style="justify-content:space-between;margin-bottom:6px">
+  <h2>电脑里的文件</h2>
+  <div class="row between" style="margin-bottom:6px">
     <span class="mono" id="fstat">加载中…</span>
     <button id="refresh">刷新</button>
   </div>
   <ul id="flist"></ul>
 </div>
 
+<div class="foot">AudioLink · 同一 WiFi / USB / 蓝牙均可访问</div>
+</div>
+
 <script>
 const $ = s => document.querySelector(s);
-const RATE = 48000, TARGET_LATENCY = 0.22;
+const RATE = 48000, TARGET_LATENCY = 0.05;
 const fmt = n => n < 1024 ? n + 'B' : n < 1048576 ? (n/1024).toFixed(1) + 'KB' : (n/1048576).toFixed(1) + 'MB';
 $('#host').textContent = location.host;
 
 /* ---------------- 浅色 / 深色 ---------------- */
 const themeBtn = $('#theme');
-function paintTheme() {
-  const t = document.documentElement.dataset.theme;
-  themeBtn.textContent = t === 'light' ? '☀' : '☾';
-  document.querySelector('meta[name=theme-color]').content = t === 'light' ? '#f4f6fa' : '#0f1115';
+let themeMode = localStorage.getItem('theme') || 'auto';
+function applyTheme() {
+  const sysDark = matchMedia('(prefers-color-scheme: dark)').matches;
+  const t = (themeMode === 'dark' || (themeMode === 'auto' && sysDark)) ? 'dark' : 'light';
+  document.documentElement.dataset.theme = t;
+  themeBtn.textContent = themeMode === 'auto' ? '◐ 跟随系统' : (themeMode === 'light' ? '☀ 浅色' : '☾ 深色');
+  document.querySelector('meta[name=theme-color]').content = t === 'light' ? '#eef2f8' : '#0b0d12';
 }
-paintTheme();
+applyTheme();
+matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => { if (themeMode === 'auto') applyTheme(); });
 themeBtn.onclick = () => {
-  const next = document.documentElement.dataset.theme === 'light' ? 'dark' : 'light';
-  document.documentElement.dataset.theme = next;
-  localStorage.setItem('theme', next);
-  paintTheme();
+  themeMode = themeMode === 'auto' ? 'light' : (themeMode === 'light' ? 'dark' : 'auto');
+  localStorage.setItem('theme', themeMode);
+  applyTheme();
 };
 
 /* ---------------- 附近的设备 ---------------- */
@@ -593,11 +1047,10 @@ async function loadDevices() {
         '<span class="dot ' + (on ? 'on' : '') + '"></span>' +
         '<span class="nm">' + esc(dev.name) + '</span>' +
         '<span class="badge">' + esc(dev.link) + '</span>' +
-        '<span class="sz" style="margin-left:8px">' + esc(dev.ip) + '</span>';
+        '<span class="sz" style="margin-left:6px">' + esc(dev.ip) + '</span>';
       const btn = document.createElement('button');
-      btn.textContent = on ? '已连接' : '连接';
+      btn.textContent = on ? '已选中' : '选择';
       btn.className = on ? 'ghost' : 'primary';
-      btn.style.marginLeft = '8px';
       btn.onclick = async () => {
         await fetch('/api/select', {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -628,7 +1081,7 @@ async function startAudio() {
   if (ctx) return;
   $('#abtn').disabled = true;
   try {
-    ctx = new (window.AudioContext || window.webkitAudioContext)();
+    ctx = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: 'interactive' });
     await ctx.resume();
     gain = ctx.createGain();
     gain.gain.value = +$('#vol').value / 100;
@@ -670,7 +1123,7 @@ function onPcm(ev) {
   const src = ctx.createBufferSource();
   src.buffer = buf; src.connect(gain);
   const now = ctx.currentTime;
-  if (playHead < now + 0.02 || playHead > now + 1.2) playHead = now + TARGET_LATENCY;
+  if (playHead < now + 0.015 || playHead > now + 0.6) playHead = now + TARGET_LATENCY;
   src.start(playHead);
   playHead += buf.duration;
   recvBytes += ev.data.byteLength;
@@ -689,6 +1142,16 @@ function teardown(msg) {
 
 $('#abtn').onclick = () => { if (ctx) teardown('未开始'); else startAudio(); };
 $('#vol').oninput = e => { if (gain) gain.gain.value = e.target.value / 100; };
+document.querySelectorAll('.modebtn').forEach(b => {
+  b.onclick = async () => {
+    try {
+      await fetch('/api/mode', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode: b.dataset.mode })
+      });
+    } catch (e) {}
+  };
+});
 
 /* ---------------- 上传文件 ---------------- */
 const drop = $('#drop'), fileInput = $('#file');
@@ -777,6 +1240,24 @@ $('#refresh').onclick = loadFiles;
 loadFiles();
 setInterval(loadFiles, 15000);
 
+/* ---------------- 手机音频 -> 电脑 ---------------- */
+setInterval(async () => {
+  try {
+    const d = await (await fetch('/api/state', { cache: 'no-store' })).json();
+    const curMode = d.audio_mode || (d.frame_ms === 20 ? 'standard' : 'low');
+    document.querySelectorAll('.modebtn').forEach(b => b.classList.toggle('on', b.dataset.mode === curMode));
+    const on = !!d.uplink_active;
+    $('#udot').className = 'dot' + (on ? ' on' : (d.uplink_error ? ' warn' : ''));
+    $('#ustat').textContent = on ? '正在播放' : (d.uplink_error ? '电脑音频异常' : '未开始');
+    if (on) {
+      $('#uinfo').textContent = '帧 ' + d.uplink_frames + ' · ' + Math.round(d.uplink_bytes / 1024) +
+        ' KB · 电平 ' + d.uplink_level + '%';
+    } else {
+      $('#uinfo').textContent = d.uplink_error || '';
+    }
+  } catch (e) {}
+}, 1000);
+
 /* 电脑端音频设备异常时提示 */
 setInterval(async () => {
   if (ctx) return;
@@ -854,10 +1335,12 @@ def lan_ips() -> list[str]:
 
 
 class DiscoverProtocol(asyncio.DatagramProtocol):
-    """UDP 自动发现：App 广播 AUDIOLINK?，这里回服务端口，App 用来源地址当服务器 IP。"""
+    """UDP 自动发现：App 广播 AUDIOLINK?，这里回 AUDIOLINK:<端口>:<URL编码的电脑名>，
+    App 用来源地址当服务器 IP，并靠电脑名在多台电脑里做选择。"""
 
-    def __init__(self, port: int) -> None:
+    def __init__(self, port: int, get_name=None) -> None:
         self.port = port
+        self.get_name = get_name or (lambda: "")
         self.transport: asyncio.DatagramTransport | None = None
 
     def connection_made(self, transport) -> None:
@@ -865,7 +1348,12 @@ class DiscoverProtocol(asyncio.DatagramProtocol):
 
     def datagram_received(self, data: bytes, addr) -> None:
         if data.strip().upper() == b"AUDIOLINK?" and self.transport is not None:
-            self.transport.sendto(f"AUDIOLINK:{self.port}".encode(), addr)
+            try:
+                name = self.get_name() or ""
+            except Exception:
+                name = ""
+            reply = f"AUDIOLINK:{self.port}:{quote(name, safe='')}"
+            self.transport.sendto(reply.encode(), addr)
 
 
 def find_adb() -> str | None:
@@ -876,7 +1364,6 @@ def find_adb() -> str | None:
         os.environ.get("ANDROID_HOME"),
         os.environ.get("ANDROID_SDK_ROOT"),
         os.path.expanduser(r"~\AppData\Local\Android\Sdk"),
-        r"D:\Code\Develop\AndroidSdk",
     ]
     for root in roots:
         if not root:
@@ -947,20 +1434,354 @@ def print_banner(port: int, inbox: Path, outbox: Path, adb_status: str) -> None:
     print()
 
 
+# --------------------------------------------------------------------------- #
+# 终端面板（TUI）：不用敲命令，实时显示设备 / 音频 / 文件 / 动态
+# --------------------------------------------------------------------------- #
+C_RESET = "\x1b[0m"
+C_DIM = "\x1b[2m"
+C_BOLD = "\x1b[1m"
+C_ACC = "\x1b[38;5;75m"
+C_OK = "\x1b[38;5;78m"
+C_WARN = "\x1b[38;5;214m"
+C_ERR = "\x1b[38;5;203m"
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+
+
+def _enable_vt() -> None:
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+
+        k = ctypes.windll.kernel32
+        h = k.GetStdHandle(-11)
+        mode = ctypes.c_uint32()
+        if k.GetConsoleMode(h, ctypes.byref(mode)):
+            k.SetConsoleMode(h, mode.value | 0x0004)
+    except Exception:
+        pass
+
+
+def _vis_width(s: str) -> int:
+    import unicodedata
+
+    s = _ANSI_RE.sub("", s)
+    return sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in s)
+
+
+def _clip_plain(s: str, max_w: int) -> str:
+    import unicodedata
+
+    if _vis_width(s) <= max_w:
+        return s
+    out = []
+    w = 0
+    for c in s:
+        cw = 2 if unicodedata.east_asian_width(c) in "WF" else 1
+        if w + cw > max_w:
+            break
+        out.append(c)
+        w += cw
+    return "".join(out)
+
+
+def _fmt_dur(sec: float) -> str:
+    sec = int(max(0, sec))
+    h, m, s = sec // 3600, (sec % 3600) // 60, sec % 60
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
+
+
+def _fmt_size(n: float) -> str:
+    if n < 1024:
+        return f"{int(n)} B"
+    if n < 1048576:
+        return f"{n / 1024:.1f} KB"
+    if n < 1073741824:
+        return f"{n / 1048576:.1f} MB"
+    return f"{n / 1073741824:.2f} GB"
+
+
+class _KeyReader:
+    """非阻塞读单个按键：Windows 用 msvcrt，其他系统用 termios + select。"""
+
+    def __init__(self) -> None:
+        self.fd = None
+        self.old = None
+        if os.name != "nt":
+            try:
+                import termios
+                import tty
+
+                if sys.stdin.isatty():
+                    self.fd = sys.stdin.fileno()
+                    self.old = termios.tcgetattr(self.fd)
+                    tty.setcbreak(self.fd)
+            except Exception:
+                self.fd = None
+                self.old = None
+
+    def read(self) -> str:
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                if msvcrt.kbhit():
+                    ch = msvcrt.getwch()
+                    if ch in ("\x00", "\xe0"):
+                        msvcrt.getwch()   # 方向键等两段式按键，吞掉第二段
+                        return ""
+                    return ch
+                return ""
+            if self.old is None:
+                return ""
+            import select
+
+            r, _, _ = select.select([sys.stdin], [], [], 0)
+            return sys.stdin.read(1) if r else ""
+        except Exception:
+            return ""
+
+    def close(self) -> None:
+        if os.name != "nt" and self.old is not None and self.fd is not None:
+            try:
+                import termios
+
+                termios.tcsetattr(self.fd, termios.TCSADRAIN, self.old)
+            except Exception:
+                pass
+            self.old = None
+
+
+class Tui:
+    def __init__(self, app: web.Application, quit_event: asyncio.Event) -> None:
+        self.app = app
+        self.quit = quit_event
+        self.prompt: list[str] | None = None   # 正在编辑的电脑名
+        self.keys = _KeyReader()
+        self._dev_ids: list[str] = []
+        self._tick = 0
+
+    async def run(self) -> None:
+        _enable_vt()
+        sys.stdout.write("\x1b[?1049h\x1b[2J\x1b[?25l")
+        sys.stdout.flush()
+        try:
+            last_draw = 0.0
+            while not self.quit.is_set():
+                await self._handle_key(self.keys.read())
+                now = time.time()
+                if now - last_draw > 0.35:
+                    self._draw()
+                    last_draw = now
+                await asyncio.sleep(0.06)
+        finally:
+            self.keys.close()
+            sys.stdout.write("\x1b[?25h\x1b[?1049l")
+            sys.stdout.flush()
+
+    async def _handle_key(self, ch: str) -> None:
+        if not ch:
+            return
+        if self.prompt is not None:
+            if ch in ("\r", "\n"):
+                name = "".join(self.prompt).strip()[:24]
+                self.prompt = None
+                if name:
+                    _dv(self.app)["pc"] = name
+                    log(f"电脑改名: {name}")
+            elif ch == "\x1b":
+                self.prompt = None
+            elif ch in ("\x08", "\x7f"):
+                if self.prompt:
+                    self.prompt.pop()
+            elif ch >= " ":
+                if len(self.prompt) < 24:
+                    self.prompt.append(ch)
+            return
+        if ch in ("q", "Q", "\x03"):
+            self.quit.set()
+        elif ch == "r":
+            self.prompt = list(_dv(self.app)["pc"])
+        elif ch == "o":
+            import webbrowser
+
+            webbrowser.open(f"http://127.0.0.1:{self.app.get('port', 8765)}")
+            log("已打开网页版（手机浏览器也是这个页面）")
+        elif ch == "m":
+            vol = self.app.get("vol")
+            cur = vol.get_mute() if vol else None
+            if cur is None:
+                log("无法读取/修改系统静音状态")
+            elif vol.set_mute(not cur):
+                self.app["automute"]["done"] = True   # 手动改过之后不再自动覆盖
+                log("电脑已静音（声音仍转发到手机）" if not cur else "电脑已取消静音")
+        elif ch in ("f", "F"):
+            pump: AudioPump = self.app["pump"]
+            pump.set_frame_ms(20 if pump.frame_ms <= 15 else 10)
+            mode_txt = "低延迟 10ms" if pump.frame_ms <= 15 else "标准 20ms"
+            log(f"电脑端音频模式: {mode_txt}")
+        elif "1" <= ch <= "9":
+            idx = int(ch) - 1
+            if 0 <= idx < len(self._dev_ids):
+                await select_device(self.app, self._dev_ids[idx])
+        self._draw()
+
+    def _draw(self) -> None:
+        try:
+            size = shutil.get_terminal_size((100, 34))
+        except Exception:
+            return
+        lines = self._frame(size.columns, size.lines)
+        out = "\x1b[H" + "\n".join(line + "\x1b[K" for line in lines) + "\x1b[J"
+        try:
+            sys.stdout.write(out)
+            sys.stdout.flush()
+        except Exception:
+            pass
+
+    def _frame(self, width: int, height: int) -> list[str]:
+        app = self.app
+        di = _dv(app)
+        pump: AudioPump = app["pump"]
+        sink: AudioSink = app["sink"]
+        now = time.time()
+        w = max(44, min(width - 2, 94))
+        selected = di["selected"]
+        devices = sorted(di["devices"].values(), key=lambda d: -d["seq"])
+        self._dev_ids = [d["id"] for d in devices]
+        port = app.get("port", 8765)
+        ips = app.get("lan_ips") or []
+        lines: list[str] = []
+
+        def add(x: str = "") -> None:
+            lines.append(x)
+
+        # 标题
+        add(f"{C_ACC}{C_BOLD}  ● AudioLink{C_RESET}  {C_BOLD}{di['pc']}{C_RESET}"
+            f" {C_DIM}· 运行 {_fmt_dur(now - app.get('start_ts', now))} · 端口 {port}{C_RESET}")
+        add(f"{C_DIM}  {'─' * w}{C_RESET}")
+
+        # 地址
+        if ips:
+            add(f"  手机访问  {C_ACC}{C_BOLD}http://{ips[0]}:{port}{C_RESET}"
+                f" {C_DIM}同一 WiFi / 蓝牙网络共享；App 自动发现，浏览器直接打开{C_RESET}")
+            if len(ips) > 1:
+                add(f"  {C_DIM}其他地址  {' · '.join(f'http://{ip}:{port}' for ip in ips[1:])}{C_RESET}")
+        else:
+            add(f"  {C_WARN}未检测到局域网地址：请用 USB 方式或检查网络{C_RESET}")
+        add(f"  本机页面  {C_DIM}http://127.0.0.1:{port}{C_RESET}"
+            f"   {C_DIM}USB: {app.get('adb', {}).get('status', '')}{C_RESET}")
+        vol = app.get("vol")
+        muted = vol.get_mute() if vol else None
+        if muted is True:
+            add(f"  电脑输出  {C_WARN}● 已静音{C_RESET} {C_DIM}本地扬声器无声，声音仍转发到手机；退出不会自动恢复{C_RESET}")
+        elif muted is False:
+            add(f"  电脑输出  {C_OK}○ 正常{C_RESET} {C_DIM}手机连上后自动静音；按 [m] 可手动切换{C_RESET}")
+        else:
+            add(f"  电脑输出  {C_DIM}○ 无法读取系统静音状态{C_RESET}")
+        add()
+
+        # 设备
+        add(f"  {C_BOLD}附近的设备{C_RESET} {C_DIM}（手机 App 打开后自动出现，按数字键切换；只有选中的设备收音频）{C_RESET}")
+        if not devices:
+            add(f"  {C_DIM}  等待设备上线…（手机打开 AudioLink App，或浏览器访问上面的地址）{C_RESET}")
+        for i, d in enumerate(devices[:6]):
+            on = d["id"] == selected
+            mark = f"{C_OK}●{C_RESET}" if on else f"{C_DIM}○{C_RESET}"
+            age = int(max(0, now - d["ts"]))
+            tag = f" {C_ACC}{C_BOLD}[当前选中]{C_RESET}" if on else ""
+            add(f"   {mark} {C_BOLD}{i + 1}{C_RESET}  {d['name'][:16]:<16} "
+                f"{C_DIM}{d['link']:<4} {d['ip']:<15} {age:>2}s 前{C_RESET}{tag}")
+        if len(devices) > 6:
+            add(f"  {C_DIM}  … 还有 {len(devices) - 6} 台{C_RESET}")
+        add()
+
+        # 音频
+        listeners = 0
+        for remote in pump.remotes.values():
+            if selected and not _is_local(remote) and remote != selected:
+                continue
+            listeners += 1
+        if pump.error:
+            a_line = f"{C_ERR}● 异常{C_RESET}  {C_DIM}{pump.error}{C_RESET}"
+        elif pump.active:
+            a_line = (f"{C_OK}● 正在转发{C_RESET}  {C_DIM}听众 {listeners} · "
+                      f"{pump.device or '默认扬声器'} · 累计 {_fmt_size(pump.bytes)}{C_RESET}")
+        else:
+            a_line = f"{C_DIM}○ 未开始（有设备开始收听时自动启动）{C_RESET}"
+        add(f"  {C_BOLD}电脑音频 → 手机{C_RESET}   {a_line}")
+        mode_name = "低延迟 10ms" if pump.frame_ms <= 15 else "标准 20ms"
+        add(f"  {C_DIM}音频模式: {mode_name} /帧 · 立体声 48kHz · 缓冲 {pump.queue.maxsize} 帧{C_RESET}")
+
+        if sink.error:
+            u_line = f"{C_ERR}● 异常{C_RESET}  {C_DIM}{sink.error}{C_RESET}"
+        elif sink.active:
+            u_line = (f"{C_OK}● 正在播放{C_RESET}  {C_DIM}帧 {sink.frames} · {_fmt_size(sink.bytes)} · "
+                      f"电平 {sink.level}% · {sink.device or '默认扬声器'}{C_RESET}")
+        else:
+            u_line = f"{C_DIM}○ 未开始（手机点「让电脑听手机」）{C_RESET}"
+        add(f"  {C_BOLD}手机音频 → 电脑{C_RESET}   {u_line}")
+        add()
+
+        # 文件
+        def cnt(p: Path) -> int:
+            try:
+                return sum(1 for x in p.iterdir() if x.is_file() and not x.name.startswith("."))
+            except OSError:
+                return 0
+
+        add(f"  {C_BOLD}文件{C_RESET}  {C_DIM}手机上传 {cnt(app['inbox'])} 个 → {app['inbox']}{C_RESET}")
+        add(f"        {C_DIM}发给手机 {cnt(app['outbox'])} 个 → {app['outbox']}{C_RESET}")
+        add()
+
+        # 动态
+        side = [f"{C_DIM}  {'─' * w}{C_RESET}"]
+        if self.prompt is not None:
+            side.append(f"  新电脑名（回车保存，Esc 取消）: {C_BOLD}{''.join(self.prompt)}{C_RESET}▏")
+        else:
+            side.append(f"  {C_ACC}[1-9]{C_RESET} 选择手机  {C_ACC}[f]{C_RESET} 音频模式  {C_ACC}[m]{C_RESET} 电脑静音  "
+                        f"{C_ACC}[r]{C_RESET} 改电脑名  {C_ACC}[o]{C_RESET} 网页  {C_ACC}[q]{C_RESET} 退出")
+
+        add(f"  {C_BOLD}最近动态{C_RESET}")
+        room = max(2, height - len(lines) - len(side) - 1)
+        logs = list(LOG_LINES)[-room:]
+        if not logs:
+            add(f"  {C_DIM}  （暂无动态）{C_RESET}")
+        for ts, msg in logs:
+            msg = str(msg).replace("\n", " ")
+            msg = _clip_plain(msg, max(12, w - 14))
+            add(f"  {C_DIM}{time.strftime('%H:%M:%S', time.localtime(ts))}{C_RESET}  {msg}")
+        add()
+        lines = lines[: max(0, height - len(side) - 1)]
+        lines.extend(side)
+        return lines
+
+
 async def run(args: argparse.Namespace) -> None:
+    global PLAIN_MODE
     base = Path(args.dir).resolve() if args.dir else Path(__file__).resolve().parent
     inbox = base / "手机上传"
     outbox = base / "发给手机"
     inbox.mkdir(parents=True, exist_ok=True)
     outbox.mkdir(parents=True, exist_ok=True)
 
-    pump = AudioPump(asyncio.get_running_loop())
+    pump = AudioPump(asyncio.get_running_loop(), frame_ms=10)
+    sink = AudioSink()
     app = web.Application(client_max_size=8 * 1024 ** 3)
     app["pump"] = pump
+    app["sink"] = sink
     app["inbox"] = inbox
     app["outbox"] = outbox
+    app["uplinks"] = {}
+    app["port"] = args.port
+    app["start_ts"] = time.time()
+    app["lan_ips"] = lan_ips()
+    app["adb"] = {"status": ""}
+    app["vol"] = WinVolume()
+    app["automute"] = {"enabled": not args.no_automute, "done": False}
     app["devinfo"] = {
         "devices": {},
+        "audio_mode": "low",
         "seq": 0,
         "selected": None,
         "pc": (getattr(args, "name", "") or socket.gethostname())[:40],
@@ -970,18 +1791,21 @@ async def run(args: argparse.Namespace) -> None:
     app.router.add_get("/api/devices", api_devices)
     app.router.add_post("/api/hello", api_hello)
     app.router.add_post("/api/select", api_select)
+    app.router.add_post("/api/mode", api_mode)
     app.router.add_post("/api/pcname", api_pc_name)
     app.router.add_get("/api/files", api_files)
     app.router.add_post("/api/upload", api_upload)
     app.router.add_post("/api/text", api_text)
     app.router.add_get("/dl/{name}", download)
     app.router.add_get("/ws/audio", ws_audio)
+    app.router.add_get("/ws/uplink", ws_uplink)
 
     async def on_startup(app: web.Application) -> None:
-        app["bcast"] = asyncio.create_task(broadcast_loop(pump))
+        app["bcast"] = asyncio.create_task(broadcast_loop(app, pump))
 
     async def on_cleanup(app: web.Application) -> None:
         pump.stop()
+        sink.stop()
         app["bcast"].cancel()
 
     app.on_startup.append(on_startup)
@@ -995,24 +1819,41 @@ async def run(args: argparse.Namespace) -> None:
     disc = None
     try:
         disc, _ = await asyncio.get_running_loop().create_datagram_endpoint(
-            lambda: DiscoverProtocol(args.port),
+            lambda: DiscoverProtocol(args.port, lambda: _dv(app)["pc"]),
             local_addr=("0.0.0.0", args.port + 1),
             allow_broadcast=True,
         )
     except OSError as exc:
-        print(f"  [警告] UDP 自动发现未启动: {exc}")
+        log(f"UDP 自动发现未启动: {exc}")
 
     adb_status = "已跳过（--no-adb）" if args.no_adb else setup_adb_reverse(args.port)
-    print_banner(args.port, inbox, outbox, adb_status)
+    app["adb"]["status"] = adb_status
+    use_tui = (sys.stdout.isatty() or args.tui) and not args.plain
+    PLAIN_MODE = not use_tui
+    if not use_tui:
+        print_banner(args.port, inbox, outbox, adb_status)
+    else:
+        ips = app["lan_ips"]
+        log(f"已启动，手机访问 http://{ips[0]}:{args.port}" if ips else "已启动（未检测到局域网地址）")
 
     if args.open:
         import webbrowser
 
         webbrowser.open(f"http://127.0.0.1:{args.port}")
 
+    quit_event = asyncio.Event()
+    tui_task = None
+    if use_tui:
+        tui_task = asyncio.create_task(Tui(app, quit_event).run())
     try:
-        await asyncio.Event().wait()
+        await quit_event.wait()
     finally:
+        if tui_task is not None:
+            tui_task.cancel()
+            try:
+                await tui_task
+            except (asyncio.CancelledError, Exception):
+                pass
         if disc is not None:
             disc.close()
         await runner.cleanup()
@@ -1023,9 +1864,12 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--bind", default="0.0.0.0")
     parser.add_argument("--dir", default=None, help="工作目录（默认脚本所在目录）")
-    parser.add_argument("--open", action="store_true", help="启动后自动打开电脑端页面")
+    parser.add_argument("--open", action="store_true", help="启动后自动打开电脑端网页")
     parser.add_argument("--no-adb", action="store_true", help="不自动执行 adb reverse")
     parser.add_argument("--name", default="", help="这台电脑在手机端显示的名字（默认取主机名）")
+    parser.add_argument("--tui", action="store_true", help="强制使用终端面板（默认在终端里自动启用）")
+    parser.add_argument("--plain", action="store_true", help="不用终端面板，按普通日志方式输出")
+    parser.add_argument("--no-automute", action="store_true", help="手机连上时不要自动静音电脑")
     args = parser.parse_args()
 
     try:
