@@ -15,3 +15,6 @@ android/*.idsig
 发给手机/*
 !手机上传/.gitkeep
 !发给手机/.gitkeep
+
+# 本机启动脚本（含本机路径，按环境自行创建/保留）
+启动AudioLink.bat
