@@ -24,11 +24,15 @@ import java.net.InetAddress;
 import java.net.InterfaceAddress;
 import java.net.NetworkInterface;
 import java.net.URL;
+import java.net.URLDecoder;
 import java.net.URLEncoder;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /** HTTP 文件互传 + UDP 自动发现。 */
@@ -41,6 +45,24 @@ public class Net {
         FileItem(String name, long size) {
             this.name = name;
             this.size = size;
+        }
+    }
+
+    /** 发现到的一台电脑。 */
+    public static class Computer {
+        public final String host;
+        public final int port;
+        public final String name;
+
+        Computer(String host, int port, String name) {
+            this.host = host;
+            this.port = port;
+            this.name = name;
+        }
+
+        /** 电脑名（没有名字时退回 IP）。 */
+        public String label() {
+            return name == null || name.isEmpty() ? host : name;
         }
     }
 
@@ -269,16 +291,18 @@ public class Net {
         return false;
     }
 
-    /** 广播发现服务端，返回 {host, port}，失败返回 null。多个网卡同时应答时择优。 */
-    public static String[] discover(int timeoutMs) {
+    /** 广播发现服务端，收集超时窗口内所有应答的电脑，失败返回空列表。 */
+    public static List<Computer> discover(int timeoutMs) {
         return discover(timeoutMs, null);
     }
 
     /**
      * 只在名字含 ifaceHint 的网卡上广播（null 表示所有网卡）。
      * 用来区分「走 WiFi」还是「走蓝牙网络共享」。
+     * 应答格式：AUDIOLINK:<port>[:<URL 编码的电脑名>]，同网多台电脑都会收进来。
      */
-    public static String[] discover(int timeoutMs, String ifaceHint) {
+    public static List<Computer> discover(int timeoutMs, String ifaceHint) {
+        List<Computer> result = new ArrayList<>();
         DatagramSocket ds = null;
         try {
             ds = new DatagramSocket();
@@ -303,7 +327,7 @@ public class Net {
                 }
             }
             if (targets.isEmpty()) {
-                return null;
+                return result;
             }
             for (InetAddress t : targets) {
                 try {
@@ -313,16 +337,14 @@ public class Net {
             }
 
             long deadline = System.currentTimeMillis() + timeoutMs;
-            String bestHost = null;
-            String bestPort = null;
-            int bestScore = Integer.MAX_VALUE;
+            Map<String, Computer> found = new LinkedHashMap<>();
             while (true) {
                 long left = deadline - System.currentTimeMillis();
                 if (left <= 0) {
                     break;
                 }
                 ds.setSoTimeout((int) Math.max(1, left));
-                byte[] buf = new byte[128];
+                byte[] buf = new byte[256];
                 DatagramPacket r = new DatagramPacket(buf, buf.length);
                 try {
                     ds.receive(r);
@@ -333,25 +355,48 @@ public class Net {
                 if (!reply.startsWith("AUDIOLINK:")) {
                     continue;
                 }
-                String host = r.getAddress().getHostAddress();
-                int score = ipScore(host);
-                if (score < bestScore) {
-                    bestScore = score;
-                    bestHost = host;
-                    bestPort = reply.substring("AUDIOLINK:".length());
+                String rest = reply.substring("AUDIOLINK:".length());
+                String portStr = rest;
+                String name = "";
+                int sep = rest.indexOf(':');
+                if (sep >= 0) {
+                    portStr = rest.substring(0, sep);
+                    name = rest.substring(sep + 1);
                 }
-                if (score == 0) {
-                    break;
+                int port;
+                try {
+                    port = Integer.parseInt(portStr.trim());
+                } catch (Exception e) {
+                    continue;
+                }
+                if (!name.isEmpty()) {
+                    try {
+                        name = URLDecoder.decode(name, "UTF-8");
+                    } catch (Exception ignored) {
+                    }
+                }
+                String host = r.getAddress().getHostAddress();
+                String key = host + ":" + port;
+                if (!found.containsKey(key)) {
+                    found.put(key, new Computer(host, port, name));
                 }
             }
-            return bestHost == null ? null : new String[]{bestHost, bestPort};
+            result.addAll(found.values());
+            Collections.sort(result, new Comparator<Computer>() {
+                @Override
+                public int compare(Computer a, Computer b) {
+                    int c = ipScore(a.host) - ipScore(b.host);
+                    return c != 0 ? c : a.host.compareTo(b.host);
+                }
+            });
         } catch (Exception e) {
-            return null;
+            // 返回已经收集到的部分
         } finally {
             if (ds != null) {
                 ds.close();
             }
         }
+        return result;
     }
 
     /** 物理网段优先，代理/虚拟网卡（198.18/198.19/100.64）排最后。 */

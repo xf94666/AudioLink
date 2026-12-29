@@ -26,7 +26,7 @@ public class AudioLinkService extends Service {
     public static final String EXTRA_PORT = "port";
 
     private static final int SAMPLE_RATE = 48000;
-    private static final int CHUNK_BYTES = 3840; // 20ms 立体声 16bit
+    private static final int CHUNK_BYTES = 1920; // 10ms 立体声 16bit
     private static final String CHANNEL_ID = "audiolink_playback";
     private static final int NOTIFY_ID = 1001;
 
@@ -135,6 +135,12 @@ public class AudioLinkService extends Service {
                         status = "断开: " + reason;
                     }
                 });
+                if (!stopped) {
+                    // 连接被服务端或网络断开：立刻停止播放，避免界面卡在“正在播放”
+                    status = "连接已断开";
+                    active = false;
+                    stopped = true;
+                }
             } catch (Exception e) {
                 status = "连接失败: " + e.getMessage();
             } finally {
@@ -163,8 +169,8 @@ public class AudioLinkService extends Service {
         releaseTrack();
         int min = AudioTrack.getMinBufferSize(SAMPLE_RATE,
                 AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT);
-        int size = Math.max(min, CHUNK_BYTES * 8); // ≈160ms 抖动缓冲
-        AudioTrack t = new AudioTrack.Builder()
+        int size = Math.max(min, CHUNK_BYTES * 2); // 目标 20ms 超低延迟缓冲（不低于系统下限）
+        AudioTrack.Builder b = new AudioTrack.Builder()
                 .setAudioAttributes(new AudioAttributes.Builder()
                         .setUsage(AudioAttributes.USAGE_MEDIA)
                         .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
@@ -175,8 +181,11 @@ public class AudioLinkService extends Service {
                         .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
                         .build())
                 .setBufferSizeInBytes(size)
-                .setTransferMode(AudioTrack.MODE_STREAM)
-                .build();
+                .setTransferMode(AudioTrack.MODE_STREAM);
+        if (Build.VERSION.SDK_INT >= 26) {
+            b.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY);
+        }
+        AudioTrack t = b.build();
         t.play();
         track = t;
     }

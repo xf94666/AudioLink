@@ -45,7 +45,7 @@ public class WsClient {
         Socket s = new Socket();
         s.setTcpNoDelay(true);
         s.connect(new InetSocketAddress(host, port), connectTimeoutMs);
-        s.setSoTimeout(20000);
+        s.setSoTimeout(3000);
         socket = s;
         in = s.getInputStream();
         out = s.getOutputStream();
@@ -172,7 +172,12 @@ public class WsClient {
         }
     }
 
-    private synchronized void sendFrame(int opcode, byte[] data) throws IOException {
+    /** 发送一个二进制帧（上行音频用）。 */
+    public void sendBinary(byte[] data) throws IOException {
+        sendFrame(0x2, data);
+    }
+
+    public synchronized void sendFrame(int opcode, byte[] data) throws IOException {
         if (out == null) {
             return;
         }
