@@ -1378,18 +1378,18 @@ def setup_adb_reverse(port: int) -> str:
     """让手机通过 USB 直接访问 127.0.0.1:port，无需 Wi-Fi。"""
     adb = find_adb()
     if not adb:
-        return "未找到 adb（USB 模式需安装 Android platform-tools）"
+                return "未找到 adb"
     try:
         dev = subprocess.run([adb, "devices"], capture_output=True, text=True, timeout=10)
         devices = [ln for ln in dev.stdout.splitlines()[1:] if ln.strip().endswith("device")]
         if not devices:
-            return "未检测到已授权的 USB 设备"
+            return "USB 未授权"
         r = subprocess.run(
             [adb, "reverse", f"tcp:{port}", f"tcp:{port}"],
             capture_output=True, text=True, timeout=10,
         )
         if r.returncode == 0:
-            return f"已为 {len(devices)} 台设备建立 USB 通道"
+            return f"USB 通道 · {len(devices)} 台"
         return f"adb reverse 失败: {(r.stderr or r.stdout).strip()[:100]}"
     except Exception as exc:
         return f"adb 调用失败: {exc}"
@@ -1402,21 +1402,21 @@ def print_banner(port: int, inbox: Path, outbox: Path, adb_status: str) -> None:
     print("  AudioLink 已启动")
     print("=" * 60)
     if ips:
-        print("  局域网 / 蓝牙网络共享：")
+        print("  局域网 / 蓝牙：")
         for idx, ip in enumerate(ips):
-            print(f"    http://{ip}:{port}" + ("    <- 推荐" if idx == 0 else ""))
+            print(f"    http://{ip}:{port}" + ("  <- 推荐" if idx == 0 else ""))
     else:
-        print("  未检测到局域网地址，请使用 USB 方式。")
-    print(f"  USB（本地回环）      : http://127.0.0.1:{port}")
+        print("  未检测到局域网，请用 USB。")
+    print(f"  USB: http://127.0.0.1:{port}")
     print(f"    {adb_status}")
-    print(f"  自动发现             : UDP {port + 1} 已开启（App 启动后自动发现，无需输入 IP）")
+    print(f"  发现: UDP {port + 1}")
     print()
-    print(f"  手机 -> 电脑 落盘目录 : {inbox}")
-    print(f"  电脑 -> 手机 取文件   : {outbox}")
+    print(f"  手机→电脑: {inbox}")
+    print(f"  电脑→手机: {outbox}")
     print()
-    print("  蓝牙：手机开启「蓝牙网络共享」并与电脑配对，App 会自动发现（无需手动填 IP）。")
-    print("  手机打不开时，请在 Windows 防火墙放行 Python（专用/公用网络）。")
-    print("  按 Ctrl+C 退出。")
+    print("  蓝牙：手机开启「蓝牙网络共享」并配对电脑。")
+    print("  打不开时：Windows 防火墙放行 Python。")
+    print("  Ctrl+C 退出。")
     print("=" * 60)
 
     if ips:
@@ -1664,32 +1664,32 @@ class Tui:
         # 地址
         if ips:
             add(f"  手机访问  {C_ACC}{C_BOLD}http://{ips[0]}:{port}{C_RESET}"
-                f" {C_DIM}同一 WiFi / 蓝牙网络共享；App 自动发现，浏览器直接打开{C_RESET}")
+                f" {C_DIM}App 自动发现 / 浏览器打开{C_RESET}")
             if len(ips) > 1:
-                add(f"  {C_DIM}其他地址  {' · '.join(f'http://{ip}:{port}' for ip in ips[1:])}{C_RESET}")
+                add(f"  {C_DIM}其他  {' · '.join(f'http://{ip}:{port}' for ip in ips[1:])}{C_RESET}")
         else:
-            add(f"  {C_WARN}未检测到局域网地址：请用 USB 方式或检查网络{C_RESET}")
+            add(f"  {C_WARN}未检测到局域网：请用 USB{C_RESET}")
         add(f"  本机页面  {C_DIM}http://127.0.0.1:{port}{C_RESET}"
             f"   {C_DIM}USB: {app.get('adb', {}).get('status', '')}{C_RESET}")
         vol = app.get("vol")
         muted = vol.get_mute() if vol else None
         if muted is True:
-            add(f"  电脑输出  {C_WARN}● 已静音{C_RESET} {C_DIM}本地扬声器无声，声音仍转发到手机；退出不会自动恢复{C_RESET}")
+            add(f"  电脑输出  {C_WARN}● 静音{C_RESET} {C_DIM}仍转发手机 · 退出不恢复{C_RESET}")
         elif muted is False:
-            add(f"  电脑输出  {C_OK}○ 正常{C_RESET} {C_DIM}手机连上后自动静音；按 [m] 可手动切换{C_RESET}")
+            add(f"  电脑输出  {C_OK}○ 正常{C_RESET} {C_DIM}连上自动静音 · [m] 切换{C_RESET}")
         else:
-            add(f"  电脑输出  {C_DIM}○ 无法读取系统静音状态{C_RESET}")
+            add(f"  电脑输出  {C_DIM}○ 状态未知{C_RESET}")
         add()
 
         # 设备
-        add(f"  {C_BOLD}附近的设备{C_RESET} {C_DIM}（手机 App 打开后自动出现，按数字键切换；只有选中的设备收音频）{C_RESET}")
+        add(f"  {C_BOLD}设备{C_RESET} {C_DIM}数字键切换 · 仅选中项收音频{C_RESET}")
         if not devices:
-            add(f"  {C_DIM}  等待设备上线…（手机打开 AudioLink App，或浏览器访问上面的地址）{C_RESET}")
+            add(f"  {C_DIM}  等待设备…（App 或浏览器连接）{C_RESET}")
         for i, d in enumerate(devices[:6]):
             on = d["id"] == selected
             mark = f"{C_OK}●{C_RESET}" if on else f"{C_DIM}○{C_RESET}"
             age = int(max(0, now - d["ts"]))
-            tag = f" {C_ACC}{C_BOLD}[当前选中]{C_RESET}" if on else ""
+            tag = f" {C_ACC}{C_BOLD}[当前]{C_RESET}" if on else ""
             add(f"   {mark} {C_BOLD}{i + 1}{C_RESET}  {d['name'][:16]:<16} "
                 f"{C_DIM}{d['link']:<4} {d['ip']:<15} {age:>2}s 前{C_RESET}{tag}")
         if len(devices) > 6:
@@ -1708,10 +1708,10 @@ class Tui:
             a_line = (f"{C_OK}● 正在转发{C_RESET}  {C_DIM}听众 {listeners} · "
                       f"{pump.device or '默认扬声器'} · 累计 {_fmt_size(pump.bytes)}{C_RESET}")
         else:
-            a_line = f"{C_DIM}○ 未开始（有设备开始收听时自动启动）{C_RESET}"
-        add(f"  {C_BOLD}电脑音频 → 手机{C_RESET}   {a_line}")
+            a_line = f"{C_DIM}○ 未开始（设备收听时启动）{C_RESET}"
+        add(f"  {C_BOLD}电脑 → 手机{C_RESET}   {a_line}")
         mode_name = "低延迟 10ms" if pump.frame_ms <= 15 else "标准 20ms"
-        add(f"  {C_DIM}音频模式: {mode_name} /帧 · 立体声 48kHz · 缓冲 {pump.queue.maxsize} 帧{C_RESET}")
+        add(f"  {C_DIM}模式 {mode_name} · 48kHz 立体声 · 缓冲 {pump.queue.maxsize} 帧{C_RESET}")
 
         if sink.error:
             u_line = f"{C_ERR}● 异常{C_RESET}  {C_DIM}{sink.error}{C_RESET}"
@@ -1719,8 +1719,8 @@ class Tui:
             u_line = (f"{C_OK}● 正在播放{C_RESET}  {C_DIM}帧 {sink.frames} · {_fmt_size(sink.bytes)} · "
                       f"电平 {sink.level}% · {sink.device or '默认扬声器'}{C_RESET}")
         else:
-            u_line = f"{C_DIM}○ 未开始（手机点「让电脑听手机」）{C_RESET}"
-        add(f"  {C_BOLD}手机音频 → 电脑{C_RESET}   {u_line}")
+            u_line = f"{C_DIM}○ 未开始（手机端开启）{C_RESET}"
+        add(f"  {C_BOLD}手机 → 电脑{C_RESET}   {u_line}")
         add()
 
         # 文件
@@ -1737,16 +1737,16 @@ class Tui:
         # 动态
         side = [f"{C_DIM}  {'─' * w}{C_RESET}"]
         if self.prompt is not None:
-            side.append(f"  新电脑名（回车保存，Esc 取消）: {C_BOLD}{''.join(self.prompt)}{C_RESET}▏")
+            side.append(f"  电脑名（回车保存 / Esc 取消）: {C_BOLD}{''.join(self.prompt)}{C_RESET}▏")
         else:
-            side.append(f"  {C_ACC}[1-9]{C_RESET} 选择手机  {C_ACC}[f]{C_RESET} 音频模式  {C_ACC}[m]{C_RESET} 电脑静音  "
-                        f"{C_ACC}[r]{C_RESET} 改电脑名  {C_ACC}[o]{C_RESET} 网页  {C_ACC}[q]{C_RESET} 退出")
+            side.append(f"  {C_ACC}[1-9]{C_RESET}设备 {C_ACC}[f]{C_RESET}模式 {C_ACC}[m]{C_RESET}静音 "
+                        f"{C_ACC}[r]{C_RESET}改名 {C_ACC}[o]{C_RESET}网页 {C_ACC}[q]{C_RESET}退出")
 
-        add(f"  {C_BOLD}最近动态{C_RESET}")
+        add(f"  {C_BOLD}动态{C_RESET}")
         room = max(2, height - len(lines) - len(side) - 1)
         logs = list(LOG_LINES)[-room:]
         if not logs:
-            add(f"  {C_DIM}  （暂无动态）{C_RESET}")
+            add(f"  {C_DIM} 暂无{C_RESET}")
         for ts, msg in logs:
             msg = str(msg).replace("\n", " ")
             msg = _clip_plain(msg, max(12, w - 14))
