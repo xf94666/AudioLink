@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import os
 import queue
 import re
@@ -375,7 +376,8 @@ class AudioSink:
     队列满时丢最旧的一帧：宁可听出一次轻微跳音，也不要越攒越长的延迟。
     """
 
-    def __init__(self) -> None:
+    def __init__(self, device_hint: str = "") -> None:
+        self.device_hint = device_hint or ""
         self.queue: queue.Queue[bytes] = queue.Queue(maxsize=2)
         self.device = ""
         self.error = ""
@@ -429,6 +431,25 @@ class AudioSink:
     def stop(self) -> None:
         self._stop.set()
 
+    def pick_speaker(self):
+        """有 device_hint 时按名字找虚拟声卡（如 CABLE Input），否则用系统默认扬声器。"""
+        hint = self.device_hint.strip().lower()
+        if hint:
+            for s in _sc.all_speakers():
+                if hint in s.name.lower():
+                    return s
+            raise RuntimeError(f"未找到音频设备「{self.device_hint}」")
+        return _sc.default_speaker()
+
+    def available(self) -> bool:
+        if not self.device_hint or _sc is None:
+            return True
+        try:
+            hint = self.device_hint.strip().lower()
+            return any(hint in s.name.lower() for s in _sc.all_speakers())
+        except Exception:
+            return False
+
     def _play(self) -> None:
         com_owned = False
         try:
@@ -441,7 +462,7 @@ class AudioSink:
 
             if _sc is None:
                 raise RuntimeError("未安装 soundcard，无法播放手机音频")
-            speaker = _sc.default_speaker()
+            speaker = self.pick_speaker()
             self.device = speaker.name
             # 播放端固定按 10ms 切片写入，兼容手机端发来的 10ms / 20ms 帧
             play_frames = SAMPLE_RATE * 10 // 1000
@@ -487,6 +508,129 @@ class AudioSink:
                     ctypes.windll.ole32.CoUninitialize()
                 except Exception:
                     pass
+
+
+# --------------------------------------------------------------------------- #
+# 语音输入：手机麦克风 → 电脑虚拟声卡（如 VB-Cable 的 CABLE Input）→ 模拟按下语音输入快捷键
+# --------------------------------------------------------------------------- #
+_VK_NAMES = {
+    "ctrl": 0x11, "control": 0x11, "alt": 0x12, "shift": 0x10, "win": 0x5B,
+    "space": 0x20, "enter": 0x0D, "tab": 0x09, "esc": 0x1B,
+    **{chr(c): c for c in range(ord("A"), ord("Z") + 1)},
+    **{str(i): 0x30 + i for i in range(10)},
+    **{f"f{i}": 0x6F + i for i in range(1, 13)},
+}
+_MODIFIER_VKS = (0x10, 0x11, 0x12, 0x5B)
+
+
+def parse_hotkey(text: str) -> tuple[list[int], int] | None:
+    """把 "Ctrl+Q" 这类写法解析成（修饰键 VK 列表, 主键 VK）；不合法返回 None。"""
+    parts = [p.strip() for p in (text or "").replace(" ", "").split("+") if p.strip()]
+    if not parts:
+        return None
+    mods: list[int] = []
+    main = 0
+    for p in parts:
+        vk = _VK_NAMES.get(p if len(p) == 1 else p.lower())
+        if vk is None:
+            return None
+        if vk in _MODIFIER_VKS:
+            if vk not in mods:
+                mods.append(vk)
+        else:
+            main = vk
+    if not main:
+        return None
+    return mods, main
+
+
+def _keybd_event(vk: int, up: bool) -> None:
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+
+        ctypes.windll.user32.keybd_event(vk, 0, 2 if up else 0, 0)
+    except Exception:
+        pass
+
+
+def hotkey_down(spec: tuple[list[int], int]) -> None:
+    mods, main = spec
+    for m in mods:
+        _keybd_event(m, False)
+    _keybd_event(main, False)
+
+
+def hotkey_up(spec: tuple[list[int], int]) -> None:
+    mods, main = spec
+    _keybd_event(main, True)
+    for m in reversed(mods):
+        _keybd_event(m, True)
+
+
+# --------------------------------------------------------------------------- #
+# 配对：新设备第一次连上来先在电脑端确认，确认后记入配对历史，下次自动放行
+# --------------------------------------------------------------------------- #
+def _save_pair(app: web.Application) -> None:
+    try:
+        app["pair"]["file"].write_text(
+            json.dumps({"paired": app["pair"]["paired"]}, ensure_ascii=False, indent=1),
+            encoding="utf-8",
+        )
+    except Exception as exc:
+        log(f"配对记录保存失败: {exc}")
+
+
+def _load_pair(app: web.Application) -> None:
+    try:
+        data = json.loads(app["pair"]["file"].read_text(encoding="utf-8"))
+        paired = data.get("paired") if isinstance(data, dict) else None
+        if isinstance(paired, dict):
+            app["pair"]["paired"] = {
+                str(k): {**v, "id": str(k)}
+                for k, v in paired.items() if isinstance(v, dict)
+            }
+    except FileNotFoundError:
+        pass
+    except Exception as exc:
+        log(f"配对记录读取失败: {exc}")
+
+
+def pair_approve(app: web.Application, pid: str) -> dict | None:
+    p = app["pair"]["pending"].pop(pid, None)
+    if not p:
+        return None
+    app["pair"]["paired"][pid] = {
+        "id": pid, "name": p["name"], "ip": p.get("ip", ""), "last": time.time(),
+    }
+    _save_pair(app)
+    log(f"已允许配对: {p['name']} ({p.get('ip', '')})")
+    return p
+
+
+def pair_deny(app: web.Application, pid: str) -> dict | None:
+    p = app["pair"]["pending"].pop(pid, None)
+    if p:
+        log(f"已拒绝配对: {p['name']} ({p.get('ip', '')})")
+    return p
+
+
+def pair_remove(app: web.Application, pid: str) -> dict | None:
+    p = app["pair"]["paired"].pop(pid, None)
+    if p:
+        _save_pair(app)
+        log(f"已解除配对: {p.get('name', pid)} ({p.get('ip', '')})")
+    return p
+
+
+def is_paired(app: web.Application, did: str, remote: str) -> bool:
+    """本机页面、或没带设备 ID 的旧客户端（浏览器）放行；带 ID 的必须是已配对设备。"""
+    if _is_local(remote):
+        return True
+    if not did:
+        return True
+    return did in app["pair"]["paired"]
 
 
 # --------------------------------------------------------------------------- #
@@ -578,6 +722,12 @@ async def api_state(request: web.Request) -> web.Response:
             "full_total_ms": round(pc_total + phone_ms, 1) if phone_fresh and phone_ms > 0 else 0.0,
             "latency_view": request.app.get("latency_view", "total"),
             "usb_tether": request.app.get("usb_tether", ""),
+            "voice_pressed": bool((request.app.get("voice") or {}).get("pressed")),
+            "voice_error": (request.app.get("voice") or {}).get("error", ""),
+            "voice_ready": bool((request.app.get("voice") or {}).get("sink") and (request.app.get("voice") or {})["sink"].available()),
+            "voice_device": (request.app.get("voice") or {}).get("sink").device if (request.app.get("voice") or {}).get("sink") else "",
+            "voice_hotkey": (request.app.get("voice") or {}).get("hotkey", ""),
+            "pair_pending": len((request.app.get("pair") or {}).get("pending", {})),
         }
     )
 
@@ -708,6 +858,27 @@ async def api_hello(request: web.Request) -> web.Response:
     }
     if is_new:
         log(f"设备上线: {name} · {link or '网络'} · {ip}")
+    # 配对：App 会带一个本机随机设备 ID；第一次连上来先在电脑端点「允许」，之后记进配对历史
+    dev_id = str(data.get("did") or "").strip()[:64]
+    pair = app["pair"]
+    paired = True
+    pair_pending = False
+    if dev_id and not _is_local(ip):
+        if dev_id in pair["paired"]:
+            pair["paired"][dev_id].update({"name": name, "ip": ip, "last": time.time()})
+            paired = True
+        else:
+            paired = False
+            pair_pending = True
+            if dev_id not in pair["pending"]:
+                pair["seq"] += 1
+                pair["pending"][dev_id] = {
+                    "id": dev_id, "name": name, "ip": ip,
+                    "ts": time.time(), "seq": pair["seq"],
+                }
+                log(f"设备申请配对: {name} ({ip}) —— 电脑网页点「允许」或在面板按 y")
+            else:
+                pair["pending"][dev_id].update({"name": name, "ip": ip})
     sel = di["selected"]
     if sel is None:
         di["selected"] = did   # 第一个出现的设备自动选中，省掉一步操作
@@ -725,6 +896,8 @@ async def api_hello(request: web.Request) -> web.Response:
             "audio_mode": audio_mode_name(app["pump"].frame_ms),
             "frame_ms": app["pump"].frame_ms,
             "latency_view": app.get("latency_view", "total"),
+            "paired": paired,
+            "pair_pending": pair_pending,
         }
     )
 
@@ -735,6 +908,7 @@ async def api_devices(request: web.Request) -> web.Response:
     _prune_devices(app)
     items = sorted(di["devices"].values(), key=lambda d: -d["seq"])
     now = time.time()
+    pair = app["pair"]
     return web.json_response(
         {
             "pc": di["pc"],
@@ -744,8 +918,32 @@ async def api_devices(request: web.Request) -> web.Response:
                  "link": d["link"], "age": int(now - d["ts"])}
                 for d in items
             ],
+            "pending": sorted(pair["pending"].values(), key=lambda p: -p.get("seq", 0)),
+            "paired": sorted(pair["paired"].values(), key=lambda p: -p.get("last", 0)),
         }
     )
+
+
+async def api_pair(request: web.Request) -> web.Response:
+    """配对操作：act = approve / deny / remove，id = 设备 ID。"""
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    act = str(data.get("act") or "")
+    pid = str(data.get("id") or "")
+    app = request.app
+    if act == "approve":
+        p = pair_approve(app, pid)
+    elif act == "deny":
+        p = pair_deny(app, pid)
+    elif act == "remove":
+        p = pair_remove(app, pid)
+    else:
+        return web.json_response({"ok": False, "error": "act 必须是 approve、deny 或 remove"}, status=400)
+    if p is None:
+        return web.json_response({"ok": False, "error": "没有这条配对记录"}, status=404)
+    return web.json_response({"ok": True})
 
 
 async def api_select(request: web.Request) -> web.Response:
@@ -930,6 +1128,129 @@ async def ws_uplink(request: web.Request) -> web.WebSocketResponse:
     return ws
 
 
+async def ws_voice(request: web.Request) -> web.WebSocketResponse:
+    """手机按住说话：手机麦克风 PCM（48k 单声道）→ 电脑虚拟声卡，同时模拟按下/松开语音输入快捷键。"""
+    app = request.app
+    remote = request.remote or ""
+    did = request.query.get("did", "")
+    if not is_paired(app, did, remote):
+        pending = did in app["pair"]["pending"]
+        raise web.HTTPForbidden(text="等待电脑端允许配对" if pending else "电脑端未允许这台设备")
+    voice = app["voice"]
+    mono = request.query.get("ch", "1") == "1"
+    ws = web.WebSocketResponse(heartbeat=10, max_msg_size=1 << 20)
+    await ws.prepare(request)
+    voice["ws"] = ws
+    log(f"语音输入: {remote} 连入")
+    try:
+        async for msg in ws:
+            if msg.type == WSMsgType.BINARY:
+                pcm = msg.data
+                if mono:
+                    try:
+                        import numpy as np
+
+                        arr = np.frombuffer(pcm, dtype="<i2")
+                        pcm = np.repeat(arr, 2).tobytes()   # 单声道复制成左右声道，虚拟声卡按立体声播放
+                    except Exception:
+                        continue
+                voice["last_audio"] = time.time()
+                voice["sink"].push(pcm)
+            elif msg.type == WSMsgType.TEXT:
+                try:
+                    cmd = json.loads(msg.data)
+                except Exception:
+                    continue
+                t = cmd.get("t")
+                if t == "press":
+                    await _voice_press(app, ws)
+                elif t == "release":
+                    _voice_release(app)
+            elif msg.type == WSMsgType.ERROR:
+                break
+    finally:
+        if voice.get("ws") is ws:
+            _voice_release(app)
+            voice["ws"] = None
+        log(f"语音输入: {remote} 断开")
+    return ws
+
+
+async def _voice_press(app: web.Application, ws: web.WebSocketResponse) -> None:
+    voice = app["voice"]
+    voice["gen"] = voice.get("gen", 0) + 1
+    gen = voice["gen"]
+    sink: AudioSink = voice["sink"]
+    voice["pressed_ts"] = time.time()
+    voice["last_audio"] = voice["pressed_ts"]
+    voice["pressed"] = True
+
+    async def reply(obj: dict) -> None:
+        try:
+            await ws.send_str(json.dumps(obj, ensure_ascii=False))
+        except Exception:
+            pass
+
+    if not sink.available():
+        msg = f"电脑端没找到虚拟声卡「{voice['device_hint']}」，请先安装 VB-Cable"
+        voice["error"] = msg
+        log("语音输入不可用: " + msg)
+        await reply({"t": "err", "msg": msg})
+        return
+    spec = voice.get("spec")
+    if not spec:
+        voice["error"] = f"快捷键「{voice['hotkey']}」格式不支持"
+        log("语音输入不可用: " + voice["error"])
+        await reply({"t": "err", "msg": voice["error"]})
+        return
+    voice["error"] = ""
+    sink.start()
+    # 先让虚拟声卡开始收声音，再按下快捷键，避免吞掉第一个字
+    await asyncio.sleep(0.05)
+    if voice.get("pressed") and voice.get("gen") == gen:
+        hotkey_down(spec)
+        voice["key_down"] = True
+        log(f"语音输入: 按下 {voice['hotkey']}")
+    await reply({"t": "ok"})
+
+    async def watchdog() -> None:
+        while voice.get("pressed") and voice.get("gen") == gen:
+            await asyncio.sleep(0.4)
+            if voice.get("gen") != gen or not voice.get("pressed"):
+                return
+            now = time.time()
+            if now - voice.get("pressed_ts", now) > 60:
+                log("语音输入: 按住超过 60 秒，自动松开")
+                _voice_release(app)
+                return
+            if now - max(voice.get("last_audio", 0.0), voice.get("pressed_ts", 0.0)) > 3.0:
+                log("语音输入: 手机音频中断，自动松开")
+                _voice_release(app)
+                return
+
+    asyncio.create_task(watchdog())
+
+
+def _voice_release(app: web.Application) -> None:
+    voice = app["voice"]
+    voice["pressed"] = False
+    if voice.get("key_down"):
+        voice["key_down"] = False
+        spec = voice.get("spec")
+        if spec:
+            hotkey_up(spec)
+            log(f"语音输入: 松开 {voice['hotkey']}")
+    sink: AudioSink = voice["sink"]
+    gen = voice.get("gen", 0)
+
+    def stop_later() -> None:
+        time.sleep(0.35)
+        if not voice.get("pressed") and voice.get("gen", 0) == gen:
+            sink.stop()
+
+    threading.Thread(target=stop_later, daemon=True).start()
+
+
 # --------------------------------------------------------------------------- #
 # 前端页面
 # --------------------------------------------------------------------------- #
@@ -1030,6 +1351,7 @@ textarea:focus{border-color:var(--acc)}
   </div>
   <ul id="devs"></ul>
   <div class="mono" id="devempty" style="margin-top:6px">正在搜索…打开手机 App 后会自动出现在这里</div>
+  <div id="pairbox"></div>
 </div>
 
 <div class="grid two" style="margin-bottom:14px">
@@ -1167,8 +1489,62 @@ async function loadDevices() {
       ul.appendChild(li);
     });
     $('#devempty').style.display = (d.devices || []).length ? 'none' : 'block';
+    renderPairBox(d);
   } catch (e) {
     /* 服务重启瞬间会失败，下一次轮询自愈 */
+  }
+}
+
+async function pairAct(act, id) {
+  try {
+    await fetch('/api/pair', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ act: act, id: id })
+    });
+  } catch (e) {}
+  loadDevices();
+}
+
+function renderPairBox(d) {
+  const box = $('#pairbox');
+  if (!box) return;
+  const pend = d.pending || [];
+  const paired = d.paired || [];
+  if (!pend.length && !paired.length) { box.innerHTML = ''; return; }
+  box.innerHTML = '';
+  pend.forEach(p => {
+    const row = document.createElement('div');
+    row.className = 'row';
+    row.style.marginTop = '10px';
+    row.innerHTML = '<span class="badge" style="color:var(--warn)">请求配对</span>' +
+      '<span class="nm" style="flex:1">' + esc(p.name) + ' <span class="mono">' + esc(p.ip || '') + '</span></span>';
+    const ok = document.createElement('button');
+    ok.className = 'primary'; ok.textContent = '允许';
+    ok.onclick = () => pairAct('approve', p.id);
+    const no = document.createElement('button');
+    no.className = 'ghost'; no.textContent = '拒绝';
+    no.onclick = () => pairAct('deny', p.id);
+    row.appendChild(ok); row.appendChild(no);
+    box.appendChild(row);
+  });
+  if (paired.length) {
+    const t = document.createElement('div');
+    t.className = 'mono';
+    t.style.marginTop = '10px';
+    t.textContent = '配对历史（已允许的设备）';
+    box.appendChild(t);
+    paired.forEach(p => {
+      const row = document.createElement('div');
+      row.className = 'row';
+      row.style.marginTop = '6px';
+      row.innerHTML = '<span class="dot on"></span>' +
+        '<span class="nm" style="flex:1">' + esc(p.name) + ' <span class="mono">' + esc(p.ip || '') + '</span></span>';
+      const rm = document.createElement('button');
+      rm.className = 'ghost'; rm.textContent = '解除配对';
+      rm.onclick = () => pairAct('remove', p.id);
+      row.appendChild(rm);
+      box.appendChild(row);
+    });
   }
 }
 loadDevices();
@@ -1831,6 +2207,18 @@ class Tui:
             self.app["usb_tether"] = await asyncio.to_thread(lambda: tether_ip(True))
             self.app["lan_ips"] = lan_ips()
             log(f"已刷新设备 · {st}")
+        elif ch in ("y", "Y"):
+            pend = sorted(self.app["pair"]["pending"].values(), key=lambda p: -p.get("seq", 0))
+            if pend:
+                pair_approve(self.app, pend[0]["id"])
+            else:
+                log("没有等待确认的配对申请")
+        elif ch in ("n", "N"):
+            pend = sorted(self.app["pair"]["pending"].values(), key=lambda p: -p.get("seq", 0))
+            if pend:
+                pair_deny(self.app, pend[0]["id"])
+            else:
+                log("没有等待确认的配对申请")
         elif ch in ("d", "D"):
             cur = self.app.get("latency_view", "total")
             nxt = {"total": "device", "device": "full", "full": "total"}.get(cur, "total")
@@ -1933,6 +2321,10 @@ class Tui:
                 f"{C_DIM}{d['link']:<4} {d['ip']:<15} {age:>2}s 前{C_RESET}{tag}")
         if len(devices) > 5:
             add(f"    {C_DIM}… 还有 {len(devices) - 5} 台{C_RESET}")
+        pend = sorted(app["pair"]["pending"].values(), key=lambda p: -p.get("seq", 0))
+        for p in pend[:2]:
+            add(f"  {C_WARN}配对申请{C_RESET} {p['name'][:14]} {C_DIM}{p.get('ip', '')}{C_RESET}"
+                f"  {C_ACC}[y]{C_RESET}允许 {C_ACC}[n]{C_RESET}拒绝")
         add()
 
         # 发送 / 接收 总览
@@ -1973,6 +2365,18 @@ class Tui:
             add(f"  {C_DIM}延迟 总时延 {_full_ms:.0f}ms{C_RESET}")
         else:
             add(f"  {C_DIM}延迟 总时延 —（等待手机上报）{C_RESET}")
+        voice = app.get("voice") or {}
+        vsink = voice.get("sink")
+        if voice.get("pressed"):
+            add(f"  {C_OK}● 语音输入中{C_RESET}  手机麦克风 → 虚拟声卡 · {C_DIM}{voice.get('hotkey', '')} 已按下{C_RESET}")
+        elif voice.get("error"):
+            add(f"  {C_WARN}○ 语音输入不可用{C_RESET}  {C_DIM}{voice['error']}{C_RESET}")
+        elif voice.get("key_down"):
+            add(f"  {C_ERR}○ 快捷键未松开{C_RESET}  {C_DIM}{voice.get('hotkey', '')}{C_RESET}")
+        else:
+            ready = vsink.available() if vsink else False
+            v_txt = "就绪" if ready else f"未找到 {voice.get('device_hint', '')}"
+            add(f"  {C_DIM}语音输入 手机按住说话 → {voice.get('hotkey', '')} · 虚拟声卡 {v_txt}{C_RESET}")
         add()
 
         # 动态（最多 4 行）
@@ -2008,9 +2412,27 @@ async def run(args: argparse.Namespace) -> None:
 
     pump = AudioPump(asyncio.get_running_loop(), frame_ms=10)
     sink = AudioSink()
+    mic_sink = AudioSink(device_hint=args.mic_device)
     app = web.Application(client_max_size=8 * 1024 ** 3)
     app["pump"] = pump
     app["sink"] = sink
+    app["pair"] = {"paired": {}, "pending": {}, "seq": 0, "file": base / "paired_devices.json"}
+    _load_pair(app)
+    hotkey_spec = parse_hotkey(args.voice_hotkey)
+    app["voice"] = {
+        "sink": mic_sink,
+        "device_hint": args.mic_device,
+        "hotkey": args.voice_hotkey,
+        "spec": hotkey_spec,
+        "pressed": False,
+        "key_down": False,
+        "gen": 0,
+        "error": "",
+        "last_audio": 0.0,
+        "ws": None,
+    }
+    if not hotkey_spec:
+        log(f"快捷键「{args.voice_hotkey}」格式不对（示例 Ctrl+Q），语音输入暂时不可用")
     app["inbox"] = inbox
     app["outbox"] = outbox
     app["uplinks"] = {}
@@ -2035,6 +2457,7 @@ async def run(args: argparse.Namespace) -> None:
     app.router.add_get("/api/devices", api_devices)
     app.router.add_post("/api/hello", api_hello)
     app.router.add_post("/api/select", api_select)
+    app.router.add_post("/api/pair", api_pair)
     app.router.add_post("/api/mode", api_mode)
     app.router.add_post("/api/client_latency", api_client_latency)
     app.router.add_post("/api/latency_view", api_latency_view)
@@ -2045,6 +2468,7 @@ async def run(args: argparse.Namespace) -> None:
     app.router.add_get("/dl/{name}", download)
     app.router.add_get("/ws/audio", ws_audio)
     app.router.add_get("/ws/uplink", ws_uplink)
+    app.router.add_get("/ws/voice", ws_voice)
 
     async def on_startup(app: web.Application) -> None:
         app["bcast"] = asyncio.create_task(broadcast_loop(app, pump))
@@ -2052,6 +2476,7 @@ async def run(args: argparse.Namespace) -> None:
     async def on_cleanup(app: web.Application) -> None:
         pump.stop()
         sink.stop()
+        _voice_release(app)
         app["bcast"].cancel()
 
     app.on_startup.append(on_startup)
@@ -2116,6 +2541,9 @@ def main() -> None:
     parser.add_argument("--tui", action="store_true", help="强制使用终端面板（默认在终端里自动启用）")
     parser.add_argument("--plain", action="store_true", help="不用终端面板，按普通日志方式输出")
     parser.add_argument("--no-automute", action="store_true", help="手机连上时不要自动静音电脑")
+    parser.add_argument("--voice-hotkey", default="Ctrl+Q", help="电脑端语音输入快捷键，默认 Ctrl+Q")
+    parser.add_argument("--mic-device", default="CABLE Input",
+                        help="虚拟声卡播放端名字（包含即可），默认 CABLE Input（VB-Audio Virtual Cable）")
     args = parser.parse_args()
 
     try:
