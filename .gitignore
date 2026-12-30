@@ -20,3 +20,6 @@ android/*.idsig
 启动AudioLink.bat
 
 native/build/
+
+# 配对历史（运行期生成）
+paired_devices.json

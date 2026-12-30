@@ -22,6 +22,7 @@ import android.provider.OpenableColumns;
 import android.text.InputType;
 import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
@@ -43,6 +44,7 @@ import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.UUID;
 import org.json.JSONObject;
 
 /**
@@ -75,8 +77,10 @@ public class MainActivity extends Activity {
     private volatile String routeLabel = "";
     private volatile boolean connecting = false;
     private String deviceName = "";
+    private String deviceId = "";
     private String pcName = "";
     private int mode = MODE_AUTO;
+    private int pendingRecordFor = 0;   // 1=发送手机声音，2=按住说话
     private int delayMode = DLY_TOTAL;
     private String themeMode = "auto";
     private boolean autoReconnect = true;
@@ -110,7 +114,10 @@ public class MainActivity extends Activity {
 
     private TextView tvChip, tvHero, tvSub, tvStats, tvUp, tvHint, tvFiles, tvDev;
     private TextView tvThemeVal, tvDelayVal, tvAudioModeVal, tvAudioModeSetVal, tvAudioDelayVal, tvScanStat, fabPerm;
-    private Button btnMain, btnFix, btnSend, btnUplink;
+    private Button btnMain, btnFix, btnSend, btnUplink, btnVoice;
+    private TextView tvVoice;
+    private boolean paired = true;
+    private boolean pairPending = false;
     private ImageView btnScan;
     private Switch swAutoReconnect;
     private ProgressBar levelBar;
@@ -165,6 +172,11 @@ public class MainActivity extends Activity {
         delayMode = getSharedPreferences(PREFS, MODE_PRIVATE).getInt("delay_view", DLY_TOTAL);
         if (delayMode < DLY_TOTAL || delayMode > DLY_FULL) delayMode = DLY_TOTAL;
         deviceName = getSharedPreferences(PREFS, MODE_PRIVATE).getString("devname", Build.MODEL);
+        deviceId = getSharedPreferences(PREFS, MODE_PRIVATE).getString("did", "");
+        if (deviceId.isEmpty()) {
+            deviceId = UUID.randomUUID().toString();
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString("did", deviceId).apply();
+        }
         autoReconnect = getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean("autoreconnect", true);
         udpAudio = getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean("udp_audio", false);
         setContentView(buildUi());
@@ -520,6 +532,7 @@ public class MainActivity extends Activity {
         pageTitle(page, "音频", "播放与接收");
 
         buildAudioBlock(page);
+        buildVoiceBlock(page);
 
         LinearLayout modeCard = card(page, 20);
         modeCard.addView(label("设置"));
@@ -650,6 +663,46 @@ public class MainActivity extends Activity {
         tvUp.setVisibility(View.GONE);
         tvUp.setPadding(0, dp(3), 0, dp(1));
         audioCard.addView(tvUp);
+    }
+
+    /** 语音输入：按住手机说话，电脑端像麦克风一样收到声音并自动按下语音输入快捷键。 */
+    private void buildVoiceBlock(LinearLayout parent) {
+        LinearLayout voiceCard = card(parent, 20);
+        voiceCard.addView(label("语音输入（对电脑说话）"));
+
+        btnVoice = new Button(this);
+        btnVoice.setText("按住说话");
+        btnVoice.setTextSize(15f);
+        btnVoice.setTextColor(cOnAccent);
+        btnVoice.setTypeface(medium());
+        btnVoice.setLetterSpacing(0.03f);
+        btnVoice.setBackground(accentGradient(25));
+        btnVoice.setStateListAnimator(null);
+        btnVoice.setElevation(dp(2));
+        btnVoice.setOnTouchListener((v, ev) -> {
+            int a = ev.getActionMasked();
+            if (a == MotionEvent.ACTION_DOWN) {
+                startVoice();
+                return true;
+            }
+            if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) {
+                stopVoice();
+                return true;
+            }
+            return true;
+        });
+        LinearLayout.LayoutParams vp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(52));
+        vp.topMargin = dp(4);
+        voiceCard.addView(btnVoice, vp);
+
+        tvVoice = new TextView(this);
+        tvVoice.setText("按住说话，电脑端自动开始语音输入");
+        tvVoice.setTextColor(cDim);
+        tvVoice.setTextSize(10.5f);
+        tvVoice.setIncludeFontPadding(false);
+        tvVoice.setPadding(0, dp(8), 0, 0);
+        voiceCard.addView(tvVoice);
     }
 
     private void buildConnBlock(LinearLayout parent) {
@@ -1525,6 +1578,7 @@ public class MainActivity extends Activity {
             it.setAction(UplinkService.ACTION_STOP);
             startService(it);
         }
+        VoiceInput.stop();
         manualDisconnect = true;
         host = null;
         routeLabel = "";
@@ -1554,14 +1608,18 @@ public class MainActivity extends Activity {
         final int p = port;
         new Thread(() -> {
             try {
-                org.json.JSONObject r = Net.hello(h, p, deviceName, linkLabel());
+                org.json.JSONObject r = Net.hello(h, p, deviceName, linkLabel(), deviceId);
                 final String pc = r.optString("pc", "");
                 final boolean sel = r.optBoolean("selected", true);
                 final String target = r.optString("target", "");
                 final String am = r.optString("audio_mode", "");
                 final String dv = r.optString("latency_view", "");
+                final boolean isPaired = r.optBoolean("paired", true);
+                final boolean isPending = r.optBoolean("pair_pending", false);
                 ui.post(() -> {
                     applyRemoteModes(am, dv);
+                    paired = isPaired;
+                    pairPending = isPending;
                     pcName = pc;
                     if (host != null) {
                         tvSub.setText((pc.isEmpty() ? "" : pc + " · ") + host + ":" + port);
@@ -1964,6 +2022,7 @@ public class MainActivity extends Activity {
                             it.setAction(UplinkService.ACTION_STOP);
                             startService(it);
                         }
+                        VoiceInput.stop();
                         setConn("已断开", cWarn);
                         tvHero.setText("连接已断开");
                         tvSub.setText(autoReconnect ? "正在重连…" : "点击下方电脑重新连接");
@@ -1993,6 +2052,7 @@ public class MainActivity extends Activity {
             it.setAction(UplinkService.ACTION_STOP);
             startService(it);
         }
+        VoiceInput.stop();
         setConn("未连接", cWarn);
         tvHero.setText("未连接");
         tvSub.setText("点击下方电脑连接");
@@ -2046,10 +2106,56 @@ public class MainActivity extends Activity {
             return;
         }
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            pendingRecordFor = 1;
             requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_RECORD);
             return;
         }
         askProjection();
+    }
+
+    // ------------------------------------------------------------------ 语音输入
+    private void startVoice() {
+        if (host == null) {
+            toast("先连接电脑");
+            return;
+        }
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            pendingRecordFor = 2;
+            requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_RECORD);
+            toast("允许录音后再按住说话");
+            return;
+        }
+        if (!paired) {
+            toast(pairPending ? "等待电脑端允许配对（电脑网页或面板点允许）" : "电脑端还没允许这台设备配对");
+        }
+        VoiceInput.start(host, port, deviceId, () -> ui.post(this::refreshStatus));
+        refreshVoice();
+    }
+
+    private void stopVoice() {
+        if (VoiceInput.active) {
+            VoiceInput.stop();
+        }
+    }
+
+    private void refreshVoice() {
+        if (btnVoice == null) {
+            return;
+        }
+        boolean on = VoiceInput.active;
+        btnVoice.setText(on ? "松开结束" : "按住说话");
+        btnVoice.setBackground(on ? shape(cDanger, 25) : accentGradient(25));
+        String s = VoiceInput.status == null ? "" : VoiceInput.status;
+        if (on) {
+            tvVoice.setText("语音输入：" + s + " · 电平 " + VoiceInput.level + "%");
+        } else if (!paired && host != null) {
+            tvVoice.setText(pairPending ? "等待电脑端确认配对…在电脑网页或面板点「允许」" : "电脑端还没允许这台设备配对");
+        } else if (s.isEmpty() || "未开始".equals(s) || "已停止".equals(s)) {
+            tvVoice.setText("按住说话，电脑端自动开始语音输入");
+        } else {
+            tvVoice.setText("语音输入：" + s);
+        }
+        tvVoice.setTextColor(on ? cAccent : cDim);
     }
 
     /** 系统投音授权弹窗：给的是「允许采集手机播放的声音」的一次性令牌。 */
@@ -2082,10 +2188,15 @@ public class MainActivity extends Activity {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
         if (requestCode == REQ_RECORD) {
             if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
-                askProjection();
+                if (pendingRecordFor == 2) {
+                    toast("已允许录音，请再按住说话");
+                } else {
+                    askProjection();
+                }
             } else {
-                toast("没有录音权限，采不到手机声音");
+                toast(pendingRecordFor == 2 ? "没有录音权限，麦克风用不了" : "没有录音权限，采不到手机声音");
             }
+            pendingRecordFor = 0;
         }
     }
 
@@ -2112,6 +2223,7 @@ public class MainActivity extends Activity {
         updateModeLabels();
         boolean active = AudioLinkService.active;
         refreshUplink();
+        refreshVoice();
         btnMain.setText(active ? "停止接收" : "接收");
         btnMain.setBackground(active ? shape(cDanger, 25) : accentGradient(25));
 

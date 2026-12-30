@@ -121,9 +121,13 @@ public class Net {
         return resp;
     }
 
-    /** 设备心跳：上报「我是谁 + 走哪条链路」，拿回电脑名与是否被选中。 */
-    public static JSONObject hello(String host, int port, String name, String link) throws Exception {
-        byte[] body = new JSONObject().put("name", name).put("link", link).toString().getBytes("UTF-8");
+    /** 设备心跳：上报「我是谁 + 走哪条链路 + 设备 ID」，拿回电脑名、是否被选中和配对状态。 */
+    public static JSONObject hello(String host, int port, String name, String link, String did) throws Exception {
+        JSONObject bodyObj = new JSONObject().put("name", name).put("link", link);
+        if (did != null && !did.isEmpty()) {
+            bodyObj.put("did", did);
+        }
+        byte[] body = bodyObj.toString().getBytes("UTF-8");
         HttpURLConnection c = (HttpURLConnection) new URL("http://" + host + ":" + port + "/api/hello").openConnection();
         c.setRequestMethod("POST");
         c.setDoOutput(true);
