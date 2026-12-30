@@ -7,14 +7,15 @@
 #include <string.h>
 #include <time.h>
 
-// 极简实时 PCM 环形缓冲：480 帧（10ms，恰好一帧），满时丢最旧帧，避免延迟堆积。
-#define RING_FRAMES 480
+// 极简实时 PCM 环形缓冲：最多一帧（10ms=480 帧或 5ms=240 帧），满时丢最旧帧。
+#define MAX_RING_FRAMES 480
 #define FRAME_BYTES 4          // 48kHz 立体声 16bit = 4 字节/帧
 #define SAMPLE_RATE 48000
 
 static AAudioStream *g_stream = NULL;
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
-static uint8_t g_buf[RING_FRAMES * FRAME_BYTES];
+static uint8_t g_buf[MAX_RING_FRAMES * FRAME_BYTES];
+static int32_t g_ring_frames = MAX_RING_FRAMES;
 static int64_t g_read = 0;   // 已消费帧计数
 static int64_t g_write = 0;  // 已写入帧计数
 static atomic_int g_running = 0;
@@ -30,11 +31,12 @@ static int32_t data_cb(AAudioStream *stream, void *userData, void *audioData, in
     uint8_t *out = (uint8_t *)audioData;
     int32_t got = 0;
     pthread_mutex_lock(&g_lock);
+    int32_t cap = g_ring_frames > 0 ? g_ring_frames : MAX_RING_FRAMES;
     int64_t avail = g_write - g_read;
     if (avail > 0) {
         int32_t take = avail < numFrames ? (int32_t)avail : numFrames;
-        int64_t pos = g_read % RING_FRAMES;
-        int32_t first = RING_FRAMES - (int32_t)pos;
+        int64_t pos = g_read % cap;
+        int32_t first = cap - (int32_t)pos;
         if (first > take) first = take;
         memcpy(out, g_buf + (size_t)pos * FRAME_BYTES, (size_t)first * FRAME_BYTES);
         if (take > first) {
@@ -83,6 +85,7 @@ JNIEXPORT jint JNICALL Java_com_audiolink_app_NativeAudio_start(
         return (jint)(r != AAUDIO_OK ? r : -1001);
     }
     pthread_mutex_lock(&g_lock);
+    g_ring_frames = MAX_RING_FRAMES;
     g_read = 0;
     g_write = 0;
     pthread_mutex_unlock(&g_lock);
@@ -105,18 +108,26 @@ JNIEXPORT void JNICALL Java_com_audiolink_app_NativeAudio_write(JNIEnv *env, jcl
     jbyte *bytes = (*env)->GetByteArrayElements(env, data, NULL);
     if (bytes == NULL) return;
     int32_t inFrames = len / FRAME_BYTES;
-    if (inFrames > RING_FRAMES) {
-        bytes += (inFrames - RING_FRAMES) * FRAME_BYTES;
-        inFrames = RING_FRAMES;
-    }
     pthread_mutex_lock(&g_lock);
-    int64_t avail = g_write - g_read;
-    if (avail + inFrames > RING_FRAMES) {
-        // 满时丢最旧帧，保证实时性
-        g_read = g_write + inFrames - RING_FRAMES;
+    // 自动跟随服务器发来的帧长：5ms(240 帧) 时环形缓冲缩到 5ms；10ms(480 帧) 时保持 10ms。
+    int32_t cap = g_ring_frames;
+    if (inFrames >= 120 && inFrames <= MAX_RING_FRAMES && inFrames != cap) {
+        cap = inFrames;
+        g_ring_frames = cap;
+        g_read = 0;
+        g_write = 0;
     }
-    int64_t pos = g_write % RING_FRAMES;
-    int32_t first = RING_FRAMES - (int32_t)pos;
+    if (inFrames > cap) {
+        bytes += (inFrames - cap) * FRAME_BYTES;
+        inFrames = cap;
+    }
+    int64_t avail = g_write - g_read;
+    if (avail + inFrames > cap) {
+        // 满时丢最旧帧，保证实时性
+        g_read = g_write + inFrames - cap;
+    }
+    int64_t pos = g_write % cap;
+    int32_t first = cap - (int32_t)pos;
     if (first > inFrames) first = inFrames;
     memcpy(g_buf + (size_t)pos * FRAME_BYTES, bytes, (size_t)first * FRAME_BYTES);
     if (inFrames > first) {
@@ -137,6 +148,7 @@ JNIEXPORT void JNICALL Java_com_audiolink_app_NativeAudio_stop(JNIEnv *env, jcla
         AAudioStream_close(s);
     }
     pthread_mutex_lock(&g_lock);
+    g_ring_frames = MAX_RING_FRAMES;
     g_read = 0;
     g_write = 0;
     pthread_mutex_unlock(&g_lock);
@@ -145,28 +157,43 @@ JNIEXPORT void JNICALL Java_com_audiolink_app_NativeAudio_stop(JNIEnv *env, jcla
 static int32_t ring_ms(void) {
     pthread_mutex_lock(&g_lock);
     int64_t avail = g_write - g_read;
+    int32_t cap = g_ring_frames > 0 ? g_ring_frames : MAX_RING_FRAMES;
     pthread_mutex_unlock(&g_lock);
     if (avail < 0) avail = 0;
-    if (avail > RING_FRAMES) avail = RING_FRAMES;
+    if (avail > cap) avail = cap;
     return (int32_t)(avail * 1000 / SAMPLE_RATE);
 }
 
-JNIEXPORT jint JNICALL Java_com_audiolink_app_NativeAudio_getLatencyMs(JNIEnv *env, jclass clazz) {
-    (void)env; (void)clazz;
+static int32_t hw_ms(void) {
     AAudioStream *s = g_stream;
     if (s == NULL) return -1;
     int64_t framePos = 0, timeNs = 0;
     aaudio_result_t tr = AAudioStream_getTimestamp(s, CLOCK_MONOTONIC, &framePos, &timeNs);
-    int32_t hwMs = 0;
-    if (tr == AAUDIO_OK) {
-        int64_t written = AAudioStream_getFramesWritten(s);
-        int64_t now = now_ns();
-        double presented = (double)framePos + (double)(now - timeNs) * SAMPLE_RATE / 1e9;
-        double pending = (double)written - presented;
-        if (pending < 0) pending = 0;
-        hwMs = (int32_t)(pending * 1000.0 / SAMPLE_RATE);
-    }
-    return ring_ms() + hwMs;
+    if (tr != AAUDIO_OK) return 0;
+    int64_t written = AAudioStream_getFramesWritten(s);
+    int64_t now = now_ns();
+    double presented = (double)framePos + (double)(now - timeNs) * SAMPLE_RATE / 1e9;
+    double pending = (double)written - presented;
+    if (pending < 0) pending = 0;
+    return (int32_t)(pending * 1000.0 / SAMPLE_RATE);
+}
+
+JNIEXPORT jint JNICALL Java_com_audiolink_app_NativeAudio_getLatencyMs(JNIEnv *env, jclass clazz) {
+    (void)env; (void)clazz;
+    if (g_stream == NULL) return -1;
+    int32_t h = hw_ms();
+    if (h < 0) return -1;
+    return ring_ms() + h;
+}
+
+JNIEXPORT jint JNICALL Java_com_audiolink_app_NativeAudio_getRingMs(JNIEnv *env, jclass clazz) {
+    (void)env; (void)clazz;
+    return ring_ms();
+}
+
+JNIEXPORT jint JNICALL Java_com_audiolink_app_NativeAudio_getHwMs(JNIEnv *env, jclass clazz) {
+    (void)env; (void)clazz;
+    return hw_ms();
 }
 
 JNIEXPORT jint JNICALL Java_com_audiolink_app_NativeAudio_getBufferMs(JNIEnv *env, jclass clazz) {

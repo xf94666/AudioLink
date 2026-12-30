@@ -14,6 +14,11 @@ import android.os.Build;
 import android.os.IBinder;
 import android.os.PowerManager;
 
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+
 /**
  * 前台服务：维持 WebSocket 音频流并写入 AudioTrack。
  * 配合 PARTIAL_WAKE_LOCK 与 WifiLock，可实现息屏后继续播放。
@@ -39,11 +44,14 @@ public class AudioLinkService extends Service {
     public static volatile int level = 0;
     public static volatile int bufferMs = 0;
     public static volatile int latencyMs = 0;
+    public static volatile int ringMs = 0;
+    public static volatile int hwMs = 0;
 
     private WsClient ws;
     private AudioTrack track;
     private volatile boolean useNative = false;
     private Thread worker;
+    private Thread reporter;
     private volatile boolean stopped = true;
     private PowerManager.WakeLock wakeLock;
     private WifiManager.WifiLock wifiLock;
@@ -97,6 +105,8 @@ public class AudioLinkService extends Service {
         level = 0;
         bufferMs = 0;
         latencyMs = 0;
+        ringMs = 0;
+        hwMs = 0;
         worker = new Thread(this::streamLoop, "audiolink-stream");
         worker.start();
     }
@@ -110,6 +120,7 @@ public class AudioLinkService extends Service {
                 createTrack();
                 status = "正在播放";
                 running = true;
+                startReporter();
                 notifyText("正在播放 " + host + ":" + port);
 
                 ws.loop(new WsClient.Listener() {
@@ -185,6 +196,51 @@ public class AudioLinkService extends Service {
         stopSelf();
     }
 
+    /** 每秒把手机端播放分项时延上报给电脑端，电脑端即可显示全链路合计。 */
+    private void startReporter() {
+        if (reporter != null && reporter.isAlive()) {
+            return;
+        }
+        reporter = new Thread(() -> {
+            while (running && !stopped) {
+                postLatency();
+                try {
+                    Thread.sleep(1000);
+                } catch (InterruptedException e) {
+                    break;
+                }
+            }
+        }, "audiolink-latency-report");
+        reporter.setDaemon(true);
+        reporter.start();
+    }
+
+    private void postLatency() {
+        HttpURLConnection c = null;
+        try {
+            String model = Build.MODEL == null ? "Android" : Build.MODEL.replace("\\", "").replace("\"", "");
+            String body = "{\"name\":\"" + model + "\",\"latency_ms\":" + latencyMs
+                    + ",\"ring_ms\":" + ringMs + ",\"hw_ms\":" + hwMs
+                    + ",\"buffer_ms\":" + bufferMs + "}";
+            URL url = new URL("http://" + host + ":" + port + "/api/client_latency");
+            c = (HttpURLConnection) url.openConnection();
+            c.setConnectTimeout(800);
+            c.setReadTimeout(800);
+            c.setRequestMethod("POST");
+            c.setDoOutput(true);
+            c.setRequestProperty("Content-Type", "application/json");
+            try (OutputStream os = c.getOutputStream()) {
+                os.write(body.getBytes(StandardCharsets.UTF_8));
+            }
+            c.getResponseCode();
+        } catch (Exception ignored) {
+        } finally {
+            if (c != null) {
+                c.disconnect();
+            }
+        }
+    }
+
     private void createTrack() {
         releaseTrack();
         try {
@@ -228,6 +284,8 @@ public class AudioLinkService extends Service {
         }
         bufferMs = 0;
         latencyMs = 0;
+        ringMs = 0;
+        hwMs = 0;
         AudioTrack t = track;
         track = null;
         if (t != null) {
@@ -248,6 +306,8 @@ public class AudioLinkService extends Service {
             if (lat >= 0) {
                 latencyMs = lat;
                 bufferMs = NativeAudio.getBufferMs();
+                ringMs = NativeAudio.getRingMs();
+                hwMs = NativeAudio.getHwMs();
             }
         } catch (Throwable ignored) {
         }
@@ -259,6 +319,8 @@ public class AudioLinkService extends Service {
             long played = t.getPlaybackHeadPosition() & 0xffffffffL;
             long queued = Math.max(0, written - played);
             bufferMs = (int) Math.min(500, queued * 1000 / SAMPLE_RATE);
+            ringMs = 0;
+            hwMs = 0;
             // 播放缓冲 + 电脑采集/队列/传输固定开销约 20ms
             latencyMs = bufferMs + 20;
         } catch (Exception ignored) {

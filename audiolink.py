@@ -183,7 +183,9 @@ class AudioPump:
     def __init__(self, loop: asyncio.AbstractEventLoop, frame_ms: int = 10) -> None:
         self.loop = loop
         self.frame_ms = frame_ms
-        self.queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=2)
+        self.queue: asyncio.Queue = asyncio.Queue(maxsize=1)
+        self.cap_ms = 0.0       # 电脑采集块平均耗时（ms）
+        self.queue_ms = 0.0     # 采集完成到广播取出之间的平均排队（ms）
         self.clients: dict[web.WebSocketResponse, asyncio.Queue] = {}
         self.remotes: dict[web.WebSocketResponse, str] = {}
         self.device = ""
@@ -211,13 +213,13 @@ class AudioPump:
         self._thread.start()
 
     def set_frame_ms(self, ms: int) -> None:
-        ms = 10 if ms <= 15 else 20
+        ms = 5 if ms <= 7 else (10 if ms <= 15 else 20)
         if ms == self.frame_ms:
             return
         was_active = self.active
         self.frame_ms = ms
         try:
-            self.queue.maxsize = max(1, int(20 / ms))
+            self.queue.maxsize = max(1, 10 // ms)
         except Exception:
             pass
         if was_active:
@@ -225,6 +227,10 @@ class AudioPump:
             if self._thread:
                 self._thread.join(timeout=1.5)
             self.ensure_started()
+
+    def record_queue_wait(self, seconds: float) -> None:
+        val = max(0.0, seconds * 1000.0)
+        self.queue_ms = val if self.queue_ms <= 0 else self.queue_ms * 0.85 + val * 0.15
 
     def stop(self) -> None:
         self._stop.set()
@@ -270,7 +276,10 @@ class AudioPump:
                     while not self._stop.is_set():
                         if self.frame_ms != ms:
                             break
+                        _t0 = time.perf_counter()
                         data = rec.record(numframes=frames)
+                        _dt = (time.perf_counter() - _t0) * 1000.0
+                        self.cap_ms = _dt if self.cap_ms <= 0 else self.cap_ms * 0.85 + _dt * 0.15
                         pcm = self._to_pcm(data, np, nbytes)
                         self._push(pcm)
         except Exception as exc:  # 设备被占用/切换输出设备时会走到这里
@@ -313,7 +322,7 @@ class AudioPump:
                 except asyncio.QueueEmpty:
                     pass
             try:
-                self.queue.put_nowait(pcm)
+                self.queue.put_nowait((pcm, time.perf_counter()))
             except asyncio.QueueFull:
                 pass
 
@@ -325,7 +334,12 @@ class AudioPump:
 
 async def broadcast_loop(app: web.Application, pump: AudioPump) -> None:
     while True:
-        pcm = await pump.queue.get()
+        item = await pump.queue.get()
+        if isinstance(item, tuple):
+            pcm, _ts = item
+            pump.record_queue_wait(time.perf_counter() - _ts)
+        else:
+            pcm = item
         selected = _dv(app)["selected"]
         for ws, q in list(pump.clients.items()):
             remote = pump.remotes.get(ws, "")
@@ -526,6 +540,12 @@ async def api_state(request: web.Request) -> web.Response:
     sink: AudioSink = request.app["sink"]
     di = _dv(request.app)
     dev = di["devices"].get(di["selected"] or "", {})
+    pl = request.app.get("phone_latency") or {}
+    phone_fresh = bool(pl) and pump.active and (time.time() - pl.get("ts", 0) <= 3.0)
+    phone_ms = int(pl.get("latency_ms", 0)) if phone_fresh else 0
+    phone_ring = int(pl.get("ring_ms", 0)) if phone_fresh else 0
+    phone_hw = int(pl.get("hw_ms", 0)) if phone_fresh else 0
+    pc_total = pump.cap_ms + pump.queue_ms
     return web.json_response(
         {
             "audio_active": pump.active,
@@ -547,13 +567,52 @@ async def api_state(request: web.Request) -> web.Response:
             "uplink_reason": sink.reason,
             "pc_muted": request.app["vol"].get_mute(),
             "frame_ms": pump.frame_ms,
-            "audio_mode": "low" if pump.frame_ms <= 15 else "standard",
+            "audio_mode": audio_mode_name(pump.frame_ms),
+            "pc_cap_ms": round(pump.cap_ms, 1),
+            "pc_queue_ms": round(pump.queue_ms, 1),
+            "pc_total_ms": round(pc_total, 1),
+            "phone_latency_ms": phone_ms,
+            "phone_ring_ms": phone_ring,
+            "phone_hw_ms": phone_hw,
+            "phone_name": str(pl.get("name", "")) if phone_fresh else "",
+            "full_total_ms": round(pc_total + phone_ms, 1) if phone_fresh and phone_ms > 0 else 0.0,
         }
     )
 
 
+async def api_client_latency(request: web.Request) -> web.Response:
+    """手机端每秒上报自己的播放分项时延，供电脑端汇总全链路延迟。"""
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    def _int(key: str) -> int:
+        try:
+            return max(0, int(round(float(data.get(key, 0)))))
+        except Exception:
+            return 0
+    info = {
+        "name": str(data.get("name", ""))[:40],
+        "latency_ms": _int("latency_ms"),
+        "ring_ms": _int("ring_ms"),
+        "hw_ms": _int("hw_ms"),
+        "buffer_ms": _int("buffer_ms"),
+        "ts": time.time(),
+    }
+    request.app["phone_latency"] = info
+    return web.json_response({"ok": True})
+
+
 # --------------------------------------------------------------------------- #
 # 设备台账：手机端定时上报「我是谁、走哪条链路」，电脑端据此列出附近设备并选择
+def audio_mode_name(frame_ms: int) -> str:
+    if frame_ms <= 7:
+        return "ultra"
+    if frame_ms <= 15:
+        return "low"
+    return "standard"
+
+
 def _dv(app: web.Application) -> dict:
     return app["devinfo"]
 
@@ -669,24 +728,27 @@ async def api_select(request: web.Request) -> web.Response:
 
 
 async def api_mode(request: web.Request) -> web.Response:
-    """切换电脑端音频模式：low=10ms 超低延迟（默认），standard=20ms 标准。"""
+    """切换电脑端音频模式：ultra=5ms 极低延迟，low=10ms 低延迟，standard=20ms 标准。"""
     try:
         data = await request.json()
     except Exception:
         data = {}
     mode = str(data.get("mode", "")).strip().lower()
-    if mode in ("low", "10", "10ms", "lowlat"):
+    if mode in ("ultra", "5", "5ms", "extreme", "min"):
+        ms = 5
+    elif mode in ("low", "10", "10ms", "lowlat"):
         ms = 10
     elif mode in ("standard", "std", "20", "20ms"):
         ms = 20
     else:
-        return web.json_response({"ok": False, "error": "mode 必须是 low 或 standard"}, status=400)
+        return web.json_response({"ok": False, "error": "mode 必须是 ultra、low 或 standard"}, status=400)
     pump: AudioPump = request.app["pump"]
     pump.set_frame_ms(ms)
-    _dv(app := request.app)["audio_mode"] = mode
-    log(f"电脑端音频模式切换: {'低延迟 10ms' if ms == 10 else '标准 20ms'}（{ms}ms/帧）")
+    _dv(app := request.app)["audio_mode"] = audio_mode_name(ms)
+    _names = {5: "极低延迟 5ms", 10: "低延迟 10ms", 20: "标准 20ms"}
+    log(f"电脑端音频模式切换: {_names[ms]}（{ms}ms/帧）")
     return web.json_response({"ok": True, "frame_ms": pump.frame_ms,
-                              "audio_mode": "low" if pump.frame_ms <= 15 else "standard"})
+                              "audio_mode": audio_mode_name(pump.frame_ms)})
 
 
 async def api_pc_name(request: web.Request) -> web.Response:
@@ -773,7 +835,7 @@ async def ws_audio(request: web.Request) -> web.WebSocketResponse:
     ws = web.WebSocketResponse(heartbeat=20)
     await ws.prepare(request)
 
-    q: asyncio.Queue = asyncio.Queue(maxsize=2)
+    q: asyncio.Queue = asyncio.Queue(maxsize=1)
     pump.clients[ws] = q
     pump.remotes[ws] = remote
     pump.ensure_started()
@@ -949,6 +1011,7 @@ textarea:focus{border-color:var(--acc)}
       <span class="mono" style="flex:none">音频模式</span>
       <button class="modebtn on" data-mode="low" id="m_low">低延迟 10ms</button>
       <button class="modebtn" data-mode="standard" id="m_std">标准 20ms</button>
+      <button class="modebtn" data-mode="ultra" id="m_ultra">极低 5ms</button>
     </div>
     <div class="mono" id="ainfo" style="margin-top:8px"></div>
     <div class="note" style="margin-top:8px">保持本页在前台、屏幕常亮；熄屏后浏览器会暂停音频。</div>
@@ -1244,7 +1307,7 @@ setInterval(loadFiles, 15000);
 setInterval(async () => {
   try {
     const d = await (await fetch('/api/state', { cache: 'no-store' })).json();
-    const curMode = d.audio_mode || (d.frame_ms === 20 ? 'standard' : 'low');
+    const curMode = d.audio_mode || (d.frame_ms === 5 ? 'ultra' : (d.frame_ms === 20 ? 'standard' : 'low'));
     document.querySelectorAll('.modebtn').forEach(b => b.classList.toggle('on', b.dataset.mode === curMode));
     const on = !!d.uplink_active;
     $('#udot').className = 'dot' + (on ? ' on' : (d.uplink_error ? ' warn' : ''));
@@ -1254,6 +1317,20 @@ setInterval(async () => {
         ' KB · 电平 ' + d.uplink_level + '%';
     } else {
       $('#uinfo').textContent = d.uplink_error || '';
+    }
+    if (!ctx) {
+      if (d.audio_active) {
+        let s = '采集 ' + d.pc_cap_ms + 'ms · 排队 ' + d.pc_queue_ms + 'ms';
+        if (d.phone_latency_ms > 0) {
+          s += ' · 手机环形 ' + d.phone_ring_ms + 'ms + 系统 ' + d.phone_hw_ms + 'ms';
+          if (d.full_total_ms > 0) s += ' · 全链路 ~' + d.full_total_ms + 'ms';
+        } else {
+          s += ' · 等待手机上报时延';
+        }
+        $('#ainfo').textContent = s;
+      } else {
+        $('#ainfo').textContent = d.error ? ('电脑端音频异常：' + d.error) : '';
+      }
     }
   } catch (e) {}
 }, 1000);
@@ -1644,8 +1721,10 @@ class Tui:
             log(f"已刷新设备 · {st}")
         elif ch in ("f", "F"):
             pump: AudioPump = self.app["pump"]
-            pump.set_frame_ms(20 if pump.frame_ms <= 15 else 10)
-            mode_txt = "低延迟 10ms" if pump.frame_ms <= 15 else "标准 20ms"
+            cur = pump.frame_ms
+            nxt = 20 if cur <= 7 else (5 if cur <= 15 else 10)
+            pump.set_frame_ms(nxt)
+            mode_txt = {5: "极低延迟 5ms", 10: "低延迟 10ms", 20: "标准 20ms"}[pump.frame_ms]
             log(f"电脑端音频模式: {mode_txt}")
         elif "1" <= ch <= "9":
             idx = int(ch) - 1
@@ -1679,8 +1758,17 @@ class Tui:
         self._dev_ids = [d["id"] for d in devices]
         port = app.get("port", 8765)
         target = di["devices"].get(selected, {}).get("name") or "手机"
-        mode_name = "低延迟 10ms" if pump.frame_ms <= 15 else "标准 20ms"
-        latency_txt = "以手机端为准"
+        mode_name = {5: "极低延迟 5ms", 10: "低延迟 10ms", 20: "标准 20ms"}.get(pump.frame_ms, f"{pump.frame_ms}ms")
+        pl = app.get("phone_latency") or {}
+        phone_fresh = bool(pl) and pump.active and pump.frame_ms > 0 and (now - pl.get("ts", 0) <= 3.0) and int(pl.get("latency_ms", 0)) > 0
+        if phone_fresh:
+            _phone_ms = int(pl.get("latency_ms", 0))
+            _full_ms = pump.cap_ms + pump.queue_ms + _phone_ms
+            latency_txt = f"{_full_ms:.0f}ms"
+        else:
+            _phone_ms = 0
+            _full_ms = 0.0
+            latency_txt = "以手机端为准"
         lines: list[str] = []
 
         def add(x: str = "") -> None:
@@ -1742,7 +1830,14 @@ class Tui:
             add(f"    {C_OK}● 正在接收{C_RESET}  手机声音 ← {C_BOLD}{target}{C_RESET}")
         else:
             add(f"    {C_DIM}○ 未接收（手机点「发送」后开始）{C_RESET}")
-        add(f"  {C_DIM}模式 {mode_name} · 48kHz 立体声 · 缓冲 {pump.queue.maxsize} 帧 · 时延 {latency_txt}{C_RESET}")
+        add(f"  {C_DIM}模式 {mode_name} · 48kHz 立体声 · 缓冲 {pump.queue.maxsize} 帧{C_RESET}")
+        if phone_fresh:
+            _ring = int(pl.get("ring_ms", 0))
+            _hw = int(pl.get("hw_ms", 0))
+            add(f"  {C_DIM}延迟 电脑采集 {pump.cap_ms:.1f}ms · 服务器排队 {pump.queue_ms:.1f}ms · "
+                f"手机环形 {_ring}ms + 系统 {_hw}ms = 合计 {_full_ms:.0f}ms{C_RESET}")
+        else:
+            add(f"  {C_DIM}延迟 电脑采集 {pump.cap_ms:.1f}ms · 服务器排队 {pump.queue_ms:.1f}ms · 手机时延 {latency_txt}{C_RESET}")
         add()
 
         # 动态（最多 4 行）
@@ -1803,6 +1898,7 @@ async def run(args: argparse.Namespace) -> None:
     app.router.add_post("/api/hello", api_hello)
     app.router.add_post("/api/select", api_select)
     app.router.add_post("/api/mode", api_mode)
+    app.router.add_post("/api/client_latency", api_client_latency)
     app.router.add_post("/api/pcname", api_pc_name)
     app.router.add_get("/api/files", api_files)
     app.router.add_post("/api/upload", api_upload)
