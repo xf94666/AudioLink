@@ -74,7 +74,7 @@ public class MainActivity extends Activity {
 
     private TextView tvChip, tvHero, tvSub, tvStats, tvUp, tvHint, tvSendStat, tvUpload, tvFiles, tvDev;
     private TextView tvThemeVal, tvScanStat, fabPerm;
-    private Button btnMain, btnFix, btnSend, btnUplink, btnScan, btnDisconnect;
+    private Button btnMain, btnFix, btnSend, btnUplink, btnScan;
     private Switch swAutoReconnect;
     private ProgressBar levelBar;
     private EditText etText;
@@ -603,17 +603,6 @@ public class MainActivity extends Activity {
         actRow.addView(manual, mlp);
         manual.setOnClickListener(v -> showManualDialog());
 
-        btnDisconnect = pill("断开连接", cSoft);
-        btnDisconnect.setTextSize(11.5f);
-        btnDisconnect.setTextColor(cDanger);
-        btnDisconnect.setBackground(shapeStroke(tint(cDanger, 0.08f), tint(cDanger, 0.35f), 16));
-        btnDisconnect.setVisibility(View.GONE);
-        btnDisconnect.setOnClickListener(v -> disconnectAll());
-        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(36));
-        dlp.topMargin = dp(8);
-        connCard.addView(btnDisconnect, dlp);
-
         LinearLayout hintRow = new LinearLayout(this);
         hintRow.setOrientation(LinearLayout.HORIZONTAL);
         hintRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -1042,14 +1031,19 @@ public class MainActivity extends Activity {
         addr.setPadding(0, dp(3), 0, 0);
         texts.addView(addr);
 
-        Button b = pill(here ? "已连接" : "连接", here ? cSoft : cAccent);
-        b.setTextColor(here ? cDim : cOnAccent);
+        Button b = pill(here ? "断开" : "连接", here ? cSoft : cAccent);
+        b.setTextColor(here ? cDanger : cOnAccent);
+        if (here) {
+            b.setBackground(shapeStroke(tint(cDanger, 0.08f), tint(cDanger, 0.35f), 16));
+        }
         b.setTextSize(11);
         LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, dp(34));
         blp.leftMargin = dp(8);
         row.addView(b, blp);
-        if (!here) {
+        if (here) {
+            b.setOnClickListener(v -> disconnectAll());
+        } else {
             b.setOnClickListener(v -> connectTo(c.host, c.port, kind));
         }
     }
@@ -1844,9 +1838,6 @@ public class MainActivity extends Activity {
         refreshUplink();
         btnMain.setText(active ? "■ 停止" : "▶ 收听");
         btnMain.setBackground(active ? shape(cDanger, 25) : accentGradient(25));
-        if (btnDisconnect != null) {
-            btnDisconnect.setVisibility(host != null ? View.VISIBLE : View.GONE);
-        }
 
         if (host == null) {
             if (!connecting) {
