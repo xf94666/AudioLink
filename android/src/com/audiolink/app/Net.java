@@ -293,6 +293,44 @@ public class Net {
         return false;
     }
 
+    /** 判断 host 是否落在名字含 hint 的网卡所在子网里（例如 rndis0 = USB 网络共享）。 */
+    public static boolean isOnIface(String host, String hint) {
+        try {
+            byte[] target = InetAddress.getByName(host).getAddress();
+            if (target.length != 4) {
+                return false;
+            }
+            int b = ((target[0] & 255) << 24) | ((target[1] & 255) << 16)
+                    | ((target[2] & 255) << 8) | (target[3] & 255);
+            for (NetworkInterface ni : Collections.list(NetworkInterface.getNetworkInterfaces())) {
+                if (!ni.isUp() || ni.isLoopback()) {
+                    continue;
+                }
+                if (!ni.getName().toLowerCase().contains(hint)) {
+                    continue;
+                }
+                for (InterfaceAddress ia : ni.getInterfaceAddresses()) {
+                    if (!(ia.getAddress() instanceof Inet4Address)) {
+                        continue;
+                    }
+                    int prefix = ia.getNetworkPrefixLength();
+                    if (prefix <= 0 || prefix > 32) {
+                        continue;
+                    }
+                    byte[] local = ia.getAddress().getAddress();
+                    int a = ((local[0] & 255) << 24) | ((local[1] & 255) << 16)
+                            | ((local[2] & 255) << 8) | (local[3] & 255);
+                    int mask = prefix == 32 ? -1 : (-1 << (32 - prefix));
+                    if ((a & mask) == (b & mask)) {
+                        return true;
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return false;
+    }
+
     /** 广播发现服务端，收集超时窗口内所有应答的电脑，失败返回空列表。 */
     public static List<Computer> discover(int timeoutMs) {
         return discover(timeoutMs, null);

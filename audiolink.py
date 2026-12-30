@@ -577,6 +577,7 @@ async def api_state(request: web.Request) -> web.Response:
             "phone_name": str(pl.get("name", "")) if phone_fresh else "",
             "full_total_ms": round(pc_total + phone_ms, 1) if phone_fresh and phone_ms > 0 else 0.0,
             "latency_view": request.app.get("latency_view", "total"),
+            "usb_tether": request.app.get("usb_tether", ""),
         }
     )
 
@@ -692,6 +693,9 @@ async def api_hello(request: web.Request) -> web.Response:
     link = (data.get("link") or "").strip()[:12]
     if ip.startswith("127."):
         link = "USB"
+    tip = request.app.get("usb_tether", "")
+    if tip and not link.startswith("USB") and ip.rsplit(".", 1)[0] == tip.rsplit(".", 1)[0]:
+        link = "USB"   # USB 网络共享网段：电脑侧统一认作 USB 链路
     did = ip or name   # 用 IP 作主键，改名不会产生重复条目
     app = request.app
     di = _dv(app)
@@ -1470,6 +1474,50 @@ def lan_ips() -> list[str]:
     return ordered
 
 
+_TETHER_CACHE: dict = {"ts": 0.0, "ip": ""}
+
+
+def tether_ip(force: bool = False) -> str:
+    """USB 网络共享（RNDIS）在电脑侧新建网卡上的 IPv4，没有则返回空。
+    手机开启「USB 网络共享」后电脑会多出一块 Remote NDIS 网卡，
+    手机与电脑在这条线上可直接互访（也能传 UDP），不需要 adb。
+    调用 PowerShell 查询网卡描述较慢，结果缓存 20 秒。"""
+    now = time.time()
+    if not force and now - _TETHER_CACHE["ts"] < 20:
+        return _TETHER_CACHE["ip"]
+    ips: list[str] = []
+    try:
+        if os.name == "nt":
+            cmd = (
+                "Get-NetAdapter -ErrorAction SilentlyContinue | "
+                "Where-Object { $_.InterfaceDescription -match 'RNDIS|Remote NDIS|USB Ethernet|CDC ECM|CDC NCM' } | "
+                "Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | "
+                "Select-Object -ExpandProperty IPAddress"
+            )
+            r = subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", cmd],
+                capture_output=True, text=True, timeout=12,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            ips = [x.strip() for x in r.stdout.splitlines() if x.strip()]
+        else:
+            r = subprocess.run(["ip", "-4", "-o", "addr", "show"], capture_output=True, text=True, timeout=4)
+            for ln in r.stdout.splitlines():
+                parts = ln.split()
+                if len(parts) >= 4 and ("rndis" in parts[1].lower() or parts[1].lower().startswith("usb")):
+                    ips.append(parts[3].split("/")[0])
+    except Exception:
+        pass
+    ip = ""
+    for x in ips:
+        if x and not x.startswith(("127.", "169.254.")):
+            ip = x
+            break
+    _TETHER_CACHE["ts"] = now
+    _TETHER_CACHE["ip"] = ip
+    return ip
+
+
 class DiscoverProtocol(asyncio.DatagramProtocol):
     """UDP 自动发现：App 广播 AUDIOLINK?，这里回 AUDIOLINK:<端口>:<URL编码的电脑名>，
     App 用来源地址当服务器 IP，并靠电脑名在多台电脑里做选择。"""
@@ -1558,6 +1606,10 @@ def print_banner(port: int, inbox: Path, outbox: Path, adb_status: str) -> None:
         print("  未检测到局域网，请用 USB。")
     print(f"  USB: http://127.0.0.1:{port}")
     print(f"    {adb_status}")
+    tip = tether_ip()
+    if tip:
+        print(f"  USB 网络共享: http://{tip}:{port}")
+        print("    手机开「USB网络共享」即可自动发现，不需要 USB 调试")
     print(f"  发现: UDP {port + 1}")
     print()
     print(f"  手机→电脑: {inbox}")
@@ -1776,6 +1828,7 @@ class Tui:
             _prune_devices(self.app)
             st = await asyncio.to_thread(setup_adb_reverse, self.app.get("port", 8765))
             self.app["adb"]["status"] = st
+            self.app["usb_tether"] = await asyncio.to_thread(lambda: tether_ip(True))
             self.app["lan_ips"] = lan_ips()
             log(f"已刷新设备 · {st}")
         elif ch in ("d", "D"):
@@ -1861,6 +1914,9 @@ class Tui:
         else:
             out_txt = f"{C_DIM}○ 未知{C_RESET}"
         adb_txt = app.get("adb", {}).get("status", "") or "未连接"
+        tip = app.get("usb_tether", "")
+        if tip:
+            adb_txt = f"{adb_txt} · USB共享 {tip}"
         add(f"  {C_DIM}输出{C_RESET} {out_txt}   {C_DIM}链路 {adb_txt}{C_RESET}")
         add()
 
@@ -1963,6 +2019,7 @@ async def run(args: argparse.Namespace) -> None:
     app["latency_view"] = "total"
     app["start_ts"] = time.time()
     app["lan_ips"] = lan_ips()
+    app["usb_tether"] = tether_ip()
     app["adb"] = {"status": ""}
     app["vol"] = WinVolume()
     app["automute"] = {"enabled": not args.no_automute, "done": False}

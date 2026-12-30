@@ -1304,7 +1304,8 @@ public class MainActivity extends Activity {
                 llDevices.removeAllViews();
                 tvScanStat.setText(found.isEmpty() ? "未找到电脑" : "电脑 · " + found.size());
                 for (Net.Computer c : found) {
-                    addDeviceRow(c, "127.0.0.1".equals(c.host) ? "USB" : "局域网");
+                    boolean usb = "127.0.0.1".equals(c.host) || Net.isOnIface(c.host, "rndis");
+                    addDeviceRow(c, usb ? "USB" : "局域网");
                 }
             });
         }).start();
@@ -1316,7 +1317,7 @@ public class MainActivity extends Activity {
         }
         usbProbing = true;
         new Thread(() -> {
-            boolean ok = Net.ping("127.0.0.1", DEFAULT_PORT, 350);
+            boolean ok = Net.ping("127.0.0.1", DEFAULT_PORT, 350) || Net.hasIface("rndis");
             ui.post(() -> {
                 usbProbing = false;
                 if (ok) {
@@ -1632,6 +1633,7 @@ public class MainActivity extends Activity {
             String kind = "";
             int foundPort = DEFAULT_PORT;
             final List<Net.Computer> cands = new ArrayList<>();
+            final boolean[] usbCands = {false};
 
             if (m == MODE_AUTO || m == MODE_USB) {
                 if (Net.ping("127.0.0.1", DEFAULT_PORT, 700)) {
@@ -1647,11 +1649,20 @@ public class MainActivity extends Activity {
                     if (Net.ping(last[0], lp, 700)) {
                         found = last[0];
                         foundPort = lp;
-                        kind = "上次地址";
+                        kind = Net.isOnIface(last[0], "rndis") ? "USB" : "上次地址";
                     }
                 }
             }
-            if (found == null && (m == MODE_AUTO || m == MODE_WIFI)) {
+            if (found == null && cands.isEmpty() && (m == MODE_AUTO || m == MODE_USB) && Net.hasIface("rndis")) {
+                // 普通 USB：手机开「USB 网络共享」后走 rndis0 广播找电脑，不需要 USB 调试
+                for (Net.Computer c : Net.discover(900, "rndis")) {
+                    if (Net.ping(c.host, c.port, 600)) {
+                        cands.add(c);
+                    }
+                }
+                usbCands[0] = !cands.isEmpty();
+            }
+            if (found == null && cands.isEmpty() && (m == MODE_AUTO || m == MODE_WIFI)) {
                 String hint = m == MODE_WIFI ? "wlan" : null;
                 if (m != MODE_WIFI || Net.hasIface("wlan")) {
                     for (Net.Computer c : Net.discover(900, hint)) {
@@ -1681,7 +1692,7 @@ public class MainActivity extends Activity {
                     return;
                 }
                 if (!cands.isEmpty()) {
-                    String linkKind = m == MODE_BT ? "蓝牙" : "局域网";
+                    String linkKind = m == MODE_BT ? "蓝牙" : (usbCands[0] ? "USB" : "局域网");
                     if (cands.size() == 1) {
                         Net.Computer c = cands.get(0);
                         connectTo(c.host, c.port, linkKind);
@@ -1772,7 +1783,8 @@ public class MainActivity extends Activity {
                 }
                 if (cands.size() == 1) {
                     Net.Computer c = cands.get(0);
-                    connectTo(c.host, c.port, "局域网");
+                    String k = Net.isOnIface(c.host, "rndis") ? "USB" : "局域网";
+                    connectTo(c.host, c.port, k);
                     toast("已连接到 " + c.label());
                 } else {
                     showPicker(cands, "局域网");
@@ -1881,7 +1893,7 @@ public class MainActivity extends Activity {
             tvHint.setText("确认电脑端已启动");
         } else if (m == MODE_USB) {
             tvHero.setText("USB 未就绪");
-            tvSub.setText("需开启 USB 调试");
+            tvSub.setText(Net.hasIface("rndis") ? "USB共享已开，搜索中…" : "开启「USB 网络共享」或 USB 调试");
             tvHint.setText("插线后重试");
         } else if (m == MODE_WIFI) {
             if (!Net.hasIface("wlan")) {
