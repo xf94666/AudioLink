@@ -52,6 +52,9 @@ public class AudioLinkService extends Service {
     public static volatile int hwMs = 0;
     /** 电脑端采集 + 队列耗时（由服务端在时延上报响应中返回）。 */
     public static volatile int pcTotalMs = 0;
+    /** 电脑端当前音频模式与延迟显示模式（便于手机端设置页同步显示）。 */
+    public static volatile String serverAudioMode = "low";
+    public static volatile String serverDelayView = "total";
 
     private WsClient ws;
     private AudioTrack track;
@@ -250,6 +253,8 @@ public class AudioLinkService extends Service {
                 }
                 JSONObject j = new JSONObject(sb.toString());
                 pcTotalMs = (int) Math.round(j.optDouble("pc_total_ms", 0.0));
+                serverAudioMode = j.optString("audio_mode", serverAudioMode);
+                serverDelayView = j.optString("latency_view", serverDelayView);
             }
         } catch (Exception ignored) {
         } finally {

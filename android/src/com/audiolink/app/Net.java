@@ -41,10 +41,12 @@ public class Net {
     public static class FileItem {
         public final String name;
         public final long size;
+        public final long mtime;
 
-        FileItem(String name, long size) {
+        FileItem(String name, long size, long mtime) {
             this.name = name;
             this.size = size;
+            this.mtime = mtime;
         }
     }
 
@@ -74,7 +76,7 @@ public class Net {
         List<FileItem> out = new ArrayList<>();
         for (int i = 0; i < arr.length(); i++) {
             JSONObject o = arr.getJSONObject(i);
-            out.add(new FileItem(o.getString("name"), o.optLong("size")));
+            out.add(new FileItem(o.getString("name"), o.optLong("size"), o.optLong("mtime")));
         }
         return out;
     }

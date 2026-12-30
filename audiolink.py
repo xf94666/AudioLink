@@ -609,6 +609,9 @@ async def api_client_latency(request: web.Request) -> web.Response:
         "pc_queue_ms": round(pump.queue_ms, 1),
         "pc_total_ms": round(pc_total, 1),
         "full_total_ms": round(pc_total + info["latency_ms"], 1) if info["latency_ms"] > 0 else 0.0,
+        "audio_mode": audio_mode_name(pump.frame_ms),
+        "frame_ms": pump.frame_ms,
+        "latency_view": request.app.get("latency_view", "total"),
     })
 
 
@@ -715,6 +718,9 @@ async def api_hello(request: web.Request) -> web.Response:
             "pc": di["pc"],
             "selected": di["selected"] == did,
             "target": di["devices"].get(di["selected"], {}).get("name", ""),
+            "audio_mode": audio_mode_name(app["pump"].frame_ms),
+            "frame_ms": app["pump"].frame_ms,
+            "latency_view": app.get("latency_view", "total"),
         }
     )
 
@@ -795,7 +801,7 @@ async def api_files(request: web.Request) -> web.Response:
     items = []
     for p in sorted(outbox.iterdir(), key=lambda x: x.stat().st_mtime, reverse=True):
         try:
-            if not p.is_file():
+            if not p.is_file() or p.name.startswith("."):
                 continue
             st = p.stat()
             items.append({"name": p.name, "size": st.st_size, "mtime": int(st.st_mtime)})
