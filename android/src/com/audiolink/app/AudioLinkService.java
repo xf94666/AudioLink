@@ -17,9 +17,13 @@ import android.os.PowerManager;
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
 import java.net.HttpURLConnection;
+import java.net.SocketTimeoutException;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 
 import org.json.JSONObject;
 
@@ -60,6 +64,10 @@ public class AudioLinkService extends Service {
     private AudioTrack track;
     private volatile boolean useNative = false;
     private Thread worker;
+    private volatile DatagramSocket udpSocket;
+    private volatile int udpPort = 0;
+    private volatile boolean udpActive = false;
+    private Thread udpThread;
     private Thread reporter;
     private volatile boolean stopped = true;
     private PowerManager.WakeLock wakeLock;
@@ -128,6 +136,7 @@ public class AudioLinkService extends Service {
                 ws = new WsClient(host, port, "/ws/audio");
                 ws.connect(6000);
                 createTrack();
+                startUdpIfEnabled();
                 status = "正在播放";
                 running = true;
                 startReporter();
@@ -140,35 +149,10 @@ public class AudioLinkService extends Service {
 
                     @Override
                     public void onAudio(byte[] pcm) {
-                        if (useNative) {
-                            try {
-                                NativeAudio.write(pcm);
-                                frames++;
-                                bytes += pcm.length;
-                                if ((frames & 15) == 0) {
-                                    updateLevel(pcm);
-                                    updateNativeLatency();
-                                }
-                                return;
-                            } catch (Throwable e) {
-                                useNative = false;
-                            }
+                        if (udpActive) {
+                            return; // 已切到 UDP 收音频，WebSocket 只保留控制连接
                         }
-                        AudioTrack t = track;
-                        if (t == null) {
-                            return;
-                        }
-                        try {
-                            t.write(pcm, 0, pcm.length);
-                            frames++;
-                            bytes += pcm.length;
-                            if ((frames & 15) == 0) {
-                                updateLevel(pcm);
-                                updateLatency(t);
-                            }
-                        } catch (Exception e) {
-                            stopped = true;
-                        }
+                        handlePcm(pcm);
                     }
 
                     @Override
@@ -206,6 +190,109 @@ public class AudioLinkService extends Service {
         stopSelf();
     }
 
+    /** 把一帧 PCM（WS 或 UDP 收到）写进播放器。 */
+    private void handlePcm(byte[] pcm) {
+        if (useNative) {
+            try {
+                NativeAudio.write(pcm);
+                frames++;
+                bytes += pcm.length;
+                if ((frames & 15) == 0) {
+                    updateLevel(pcm);
+                    updateNativeLatency();
+                }
+                return;
+            } catch (Throwable e) {
+                useNative = false;
+            }
+        }
+        AudioTrack t = track;
+        if (t == null) {
+            return;
+        }
+        try {
+            t.write(pcm, 0, pcm.length);
+            frames++;
+            bytes += pcm.length;
+            if ((frames & 15) == 0) {
+                updateLevel(pcm);
+                updateLatency(t);
+            }
+        } catch (Exception e) {
+            stopped = true;
+        }
+    }
+
+    /** 设置里开了「UDP 音频」时，开一个临时 UDP 端口收音频帧（4 字节序号 + PCM）。 */
+    private void startUdpIfEnabled() {
+        stopUdp();
+        boolean enabled = getSharedPreferences("audiolink", MODE_PRIVATE).getBoolean("udp_audio", false);
+        if (!enabled) {
+            return;
+        }
+        try {
+            DatagramSocket s = new DatagramSocket(0);
+            s.setReceiveBufferSize(1 << 20);
+            s.setSoTimeout(1000);
+            udpSocket = s;
+            udpPort = s.getLocalPort();
+            udpActive = true;
+            udpThread = new Thread(() -> udpLoop(s), "audiolink-udp");
+            udpThread.setDaemon(true);
+            udpThread.start();
+        } catch (Exception e) {
+            udpActive = false;
+            udpPort = 0;
+            udpSocket = null;
+        }
+    }
+
+    private void udpLoop(DatagramSocket s) {
+        byte[] buf = new byte[4096];
+        long lastSeq = -1;
+        while (!stopped && udpActive && udpSocket == s) {
+            try {
+                DatagramPacket p = new DatagramPacket(buf, buf.length);
+                s.receive(p);
+                int len = p.getLength();
+                if (len <= 4) {
+                    continue;
+                }
+                long seq = (buf[0] & 0xffL) | ((buf[1] & 0xffL) << 8)
+                        | ((buf[2] & 0xffL) << 16) | ((buf[3] & 0xffL) << 24);
+                if (lastSeq >= 0 && seq <= lastSeq) {
+                    continue; // 旧包/重复包直接丢
+                }
+                lastSeq = seq;
+                handlePcm(Arrays.copyOfRange(buf, 4, len));
+            } catch (SocketTimeoutException te) {
+                // 暂未收到包，继续等
+            } catch (Exception e) {
+                if (stopped || udpSocket != s) {
+                    break;
+                }
+            }
+        }
+    }
+
+    private void stopUdp() {
+        udpActive = false;
+        udpPort = 0;
+        DatagramSocket s = udpSocket;
+        udpSocket = null;
+        if (s != null) {
+            try {
+                s.close();
+            } catch (Exception ignored) {
+            }
+        }
+        Thread t = udpThread;
+        udpThread = null;
+        if (t != null) {
+            t.interrupt();
+        }
+    }
+
     /** 每秒把手机端播放分项时延上报给电脑端，电脑端即可显示全链路合计。 */
     private void startReporter() {
         if (reporter != null && reporter.isAlive()) {
@@ -231,7 +318,8 @@ public class AudioLinkService extends Service {
             String model = Build.MODEL == null ? "Android" : Build.MODEL.replace("\\", "").replace("\"", "");
             String body = "{\"name\":\"" + model + "\",\"latency_ms\":" + latencyMs
                     + ",\"ring_ms\":" + ringMs + ",\"hw_ms\":" + hwMs
-                    + ",\"buffer_ms\":" + bufferMs + "}";
+                    + ",\"buffer_ms\":" + bufferMs
+                    + ",\"udp_port\":" + (udpActive ? udpPort : 0) + "}";
             URL url = new URL("http://" + host + ":" + port + "/api/client_latency");
             c = (HttpURLConnection) url.openConnection();
             c.setConnectTimeout(800);
@@ -298,6 +386,7 @@ public class AudioLinkService extends Service {
     }
 
     private void releaseTrack() {
+        stopUdp();
         if (useNative) {
             try {
                 NativeAudio.stop();

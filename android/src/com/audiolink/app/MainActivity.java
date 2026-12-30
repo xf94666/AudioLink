@@ -80,6 +80,7 @@ public class MainActivity extends Activity {
     private int delayMode = DLY_TOTAL;
     private String themeMode = "auto";
     private boolean autoReconnect = true;
+    private boolean udpAudio = false;
     private boolean manualDisconnect = false;
     private long lastModeSetAt = 0;
     private long lastDelaySetAt = 0;
@@ -165,6 +166,7 @@ public class MainActivity extends Activity {
         if (delayMode < DLY_TOTAL || delayMode > DLY_FULL) delayMode = DLY_TOTAL;
         deviceName = getSharedPreferences(PREFS, MODE_PRIVATE).getString("devname", Build.MODEL);
         autoReconnect = getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean("autoreconnect", true);
+        udpAudio = getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean("udp_audio", false);
         setContentView(buildUi());
         askNotificationPermission();
         refreshStatus();
@@ -919,6 +921,17 @@ public class MainActivity extends Activity {
         addDivider(conn);
         tvAudioModeSetVal = row(conn, "audio", "音频模式", "5 / 10 / 20ms · 双端同步", audioModeLabel(), cAccent,
                 true, v -> chooseAudioMode());
+        addDivider(conn);
+        LinearLayout udpRow = settingRow(conn, "cast", "UDP 音频", "延迟更低（实验）");
+        Switch swUdp = new Switch(this);
+        swUdp.setChecked(udpAudio);
+        swUdp.setPadding(0, 0, 0, 0);
+        udpRow.addView(swUdp);
+        swUdp.setOnCheckedChangeListener((b, checked) -> {
+            udpAudio = checked;
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean("udp_audio", checked).apply();
+            toast(checked ? "UDP 音频已开启，重新点「接收」生效" : "已切回 WebSocket 传输");
+        });
         addDivider(conn);
         row(conn, "battery", "后台保活", "电池优化", "", cDim,
                 true, v -> openSystem("android.settings.IGNORE_BATTERY_OPTIMIZATION_SETTINGS"));

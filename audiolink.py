@@ -23,6 +23,7 @@ import queue
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -341,11 +342,50 @@ async def broadcast_loop(app: web.Application, pump: AudioPump) -> None:
         else:
             pcm = item
         selected = _dv(app)["selected"]
+        # UDP 音频通道（可选）：手机在心跳里上报 udp_port 后，音频帧改走 UDP 发过去，
+        # WebSocket 只保留控制与设备在线状态。
+        now_ts = time.time()
+        udp = app.get("udp_clients") or {}
+        sock = app.get("udp_sock")
+        udp_ips: set[str] = set()
+        for ip, info in list(udp.items()):
+            if now_ts - info.get("ts", 0) > 8.0:
+                udp.pop(ip, None)
+                continue
+            if not info.get("port"):
+                continue
+            udp_ips.add(ip)
+            if sock is None:
+                continue
+            if selected and not _is_local(ip) and ip != selected:
+                continue
+            seq = int(info.get("seq", 0)) + 1
+            if seq > 0xFFFFFFFF:
+                seq = 1
+            info["seq"] = seq
+            try:
+                sock.sendto(struct.pack("<I", seq) + pcm, (ip, int(info["port"])))
+                info["sent"] = int(info.get("sent", 0)) + 1
+            except Exception:
+                pass
+        # 改用 UDP 的手机，WebSocket 上不再有音频数据；每秒发一次 ping 保活，
+        # 否则手机端 3 秒读超时会以为连接断开。
+        ping_ts = app.setdefault("udp_ping", {})
+        for ws2 in list(pump.clients.keys()):
+            r2 = pump.remotes.get(ws2, "")
+            if r2 in udp_ips and now_ts - ping_ts.get(r2, 0) >= 1.0:
+                ping_ts[r2] = now_ts
+                try:
+                    await ws2.ping()
+                except Exception:
+                    pass
         for ws, q in list(pump.clients.items()):
             remote = pump.remotes.get(ws, "")
             # 电脑端选了某台设备后，只给它（和本机页面）发音频
             if selected and not _is_local(remote) and remote != selected:
                 continue
+            if remote in udp_ips:
+                continue   # 这台手机已改用 UDP 收音频
             if q.full():
                 try:
                     q.get_nowait()
@@ -578,6 +618,10 @@ async def api_state(request: web.Request) -> web.Response:
             "full_total_ms": round(pc_total + phone_ms, 1) if phone_fresh and phone_ms > 0 else 0.0,
             "latency_view": request.app.get("latency_view", "total"),
             "usb_tether": request.app.get("usb_tether", ""),
+            "udp_clients": [
+                {"ip": k, "port": v.get("port", 0), "sent": v.get("sent", 0)}
+                for k, v in (request.app.get("udp_clients") or {}).items()
+            ],
         }
     )
 
@@ -602,6 +646,22 @@ async def api_client_latency(request: web.Request) -> web.Response:
         "ts": time.time(),
     }
     request.app["phone_latency"] = info
+    # 手机是否启用 UDP 音频（0 或没传 = 走 WebSocket）
+    try:
+        udp_port = int(round(float(data.get("udp_port", 0))))
+    except Exception:
+        udp_port = 0
+    if udp_port < 0 or udp_port > 65535:
+        udp_port = 0
+    if udp_port > 0:
+        row = {"port": udp_port, "ts": time.time()}
+        old = (request.app.get("udp_clients") or {}).get(request.remote or "")
+        if old and old.get("port") == udp_port:
+            row["seq"] = old.get("seq", 0)
+            row["sent"] = old.get("sent", 0)
+        request.app.setdefault("udp_clients", {})[request.remote or ""] = row
+    else:
+        request.app.get("udp_clients", {}).pop(request.remote or "", None)
     pump: AudioPump = request.app["pump"]
     pc_total = pump.cap_ms + pump.queue_ms
     return web.json_response({
@@ -2021,6 +2081,16 @@ async def run(args: argparse.Namespace) -> None:
     app["lan_ips"] = lan_ips()
     app["usb_tether"] = tether_ip()
     app["adb"] = {"status": ""}
+    # UDP 音频发送端（可选）：音频帧按「4 字节序号 + PCM」发到手机上报的端口
+    app["udp_clients"] = {}
+    try:
+        us = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        us.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1 << 20)
+        us.setblocking(False)
+        app["udp_sock"] = us
+    except Exception as exc:
+        app["udp_sock"] = None
+        log(f"UDP 音频发送未启动: {exc}")
     app["vol"] = WinVolume()
     app["automute"] = {"enabled": not args.no_automute, "done": False}
     app["devinfo"] = {
@@ -2053,6 +2123,11 @@ async def run(args: argparse.Namespace) -> None:
         pump.stop()
         sink.stop()
         app["bcast"].cancel()
+        if app.get("udp_sock") is not None:
+            try:
+                app["udp_sock"].close()
+            except Exception:
+                pass
 
     app.on_startup.append(on_startup)
     app.on_cleanup.append(on_cleanup)
