@@ -2697,8 +2697,42 @@ class Tui:
         return lines
 
 
+def probe_audiolink(port: int) -> bool:
+    """检查本机该端口上是否已经有 AudioLink 在运行。"""
+    import urllib.request
+
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/state", timeout=1.5) as resp:
+            if resp.status != 200:
+                return False
+            data = json.loads(resp.read().decode("utf-8"))
+            return isinstance(data, dict) and all(
+                k in data for k in ("audio_active", "uplink_active", "inbox", "pc")
+            )
+    except Exception:
+        return False
+
+
+def open_existing_instance(port: int) -> bool:
+    """已有 AudioLink 运行时直接打开它的网页并返回 True。"""
+    if not probe_audiolink(port):
+        return False
+    url = f"http://127.0.0.1:{port}"
+    print(f"检测到 AudioLink 已在运行（{url}），已直接打开已有实例的网页。", flush=True)
+    if os.environ.get("AUDIOLINK_NO_BROWSER") != "1":
+        try:
+            import webbrowser
+
+            webbrowser.open(url)
+        except Exception:
+            pass
+    return True
+
+
 async def run(args: argparse.Namespace) -> None:
     global PLAIN_MODE
+    if open_existing_instance(args.port):
+        return
     base = Path(args.dir).resolve() if args.dir else Path(__file__).resolve().parent
     inbox = base / "手机上传"
     outbox = base / "发给手机"
@@ -2796,7 +2830,13 @@ async def run(args: argparse.Namespace) -> None:
 
     runner = web.AppRunner(app, access_log=None)
     await runner.setup()
-    await web.TCPSite(runner, args.bind, args.port).start()
+    try:
+        await web.TCPSite(runner, args.bind, args.port).start()
+    except OSError as exc:
+        await runner.cleanup()
+        raise SystemExit(
+            f"端口 {args.port} 已被其他程序占用（{exc}），请关闭占用程序，或用 --port 指定其他端口"
+        ) from None
 
     # UDP 自动发现（供 App 找到本机地址，局域网与蓝牙网络共享下都可用）
     disc = None
