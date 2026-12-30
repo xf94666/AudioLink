@@ -42,6 +42,7 @@ public class AudioLinkService extends Service {
 
     private WsClient ws;
     private AudioTrack track;
+    private volatile boolean useNative = false;
     private Thread worker;
     private volatile boolean stopped = true;
     private PowerManager.WakeLock wakeLock;
@@ -118,6 +119,20 @@ public class AudioLinkService extends Service {
 
                     @Override
                     public void onAudio(byte[] pcm) {
+                        if (useNative) {
+                            try {
+                                NativeAudio.write(pcm);
+                                frames++;
+                                bytes += pcm.length;
+                                if ((frames & 15) == 0) {
+                                    updateLevel(pcm);
+                                    updateNativeLatency();
+                                }
+                                return;
+                            } catch (Throwable e) {
+                                useNative = false;
+                            }
+                        }
                         AudioTrack t = track;
                         if (t == null) {
                             return;
@@ -172,6 +187,14 @@ public class AudioLinkService extends Service {
 
     private void createTrack() {
         releaseTrack();
+        try {
+            if (NativeAudio.start(SAMPLE_RATE, 2, 240, 120) == 0) {
+                useNative = true;
+                return;
+            }
+        } catch (Throwable ignored) {
+        }
+        useNative = false;
         int min = AudioTrack.getMinBufferSize(SAMPLE_RATE,
                 AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT);
         int size = Math.max(min, CHUNK_BYTES * 2); // 目标 20ms 超低延迟缓冲（不低于系统下限）
@@ -196,6 +219,13 @@ public class AudioLinkService extends Service {
     }
 
     private void releaseTrack() {
+        if (useNative) {
+            try {
+                NativeAudio.stop();
+            } catch (Throwable ignored) {
+            }
+            useNative = false;
+        }
         bufferMs = 0;
         latencyMs = 0;
         AudioTrack t = track;
@@ -209,6 +239,17 @@ public class AudioLinkService extends Service {
                 t.release();
             } catch (Exception ignored) {
             }
+        }
+    }
+
+    private void updateNativeLatency() {
+        try {
+            int lat = NativeAudio.getLatencyMs();
+            if (lat >= 0) {
+                latencyMs = lat;
+                bufferMs = NativeAudio.getBufferMs();
+            }
+        } catch (Throwable ignored) {
         }
     }
 
