@@ -88,6 +88,7 @@ public class MainActivity extends Activity {
     private TextView[] chips = new TextView[4];
     private int tab = 0;
     private boolean scanningDevices = false;
+    private boolean usbProbing = false, usbPresent = false;
 
     private boolean polling = false;
     private int tick = 0;
@@ -100,6 +101,8 @@ public class MainActivity extends Activity {
                 checkAlive();
                 if (host != null) {
                     sendHello();
+                } else if (tab == 0) {
+                    probeUsb();
                 }
             }
             if (polling) {
@@ -416,9 +419,42 @@ public class MainActivity extends Activity {
 
     // ------------------------------------------------------------------ 连接页
     private View buildConnectPage() {
+        boolean wide = getResources().getConfiguration().screenWidthDp >= 600;
         LinearLayout page = new LinearLayout(this);
         page.setOrientation(LinearLayout.VERTICAL);
 
+        if (wide) {
+            LinearLayout cols = new LinearLayout(this);
+            cols.setOrientation(LinearLayout.HORIZONTAL);
+            page.addView(cols, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+            LinearLayout left = new LinearLayout(this);
+            left.setOrientation(LinearLayout.VERTICAL);
+            cols.addView(left, new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+            LinearLayout right = new LinearLayout(this);
+            right.setOrientation(LinearLayout.VERTICAL);
+            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            rlp.leftMargin = dp(12);
+            cols.addView(right, rlp);
+
+            buildHeroBlock(left);
+            buildConnBlock(left);
+            buildDevicesBlock(left);
+            buildAudioBlock(right);
+        } else {
+            buildHeroBlock(page);
+            buildAudioBlock(page);
+            buildConnBlock(page);
+            buildDevicesBlock(page);
+        }
+        return page;
+    }
+
+    private void buildHeroBlock(LinearLayout parent) {
         // 状态主卡
         LinearLayout hero = new LinearLayout(this);
         hero.setOrientation(LinearLayout.HORIZONTAL);
@@ -429,7 +465,10 @@ public class MainActivity extends Activity {
         hero.setBackground(heroBg);
         hero.setPadding(dp(15), dp(15), dp(15), dp(15));
         hero.setElevation(dp(1));
-        page.addView(hero);
+        LinearLayout.LayoutParams hp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        hp.bottomMargin = dp(12);
+        parent.addView(hero, hp);
 
         TextView heroIcon = new TextView(this);
         heroIcon.setText("♪");
@@ -457,7 +496,7 @@ public class MainActivity extends Activity {
         heroText.addView(tvHero);
 
         tvSub = new TextView(this);
-        tvSub.setText("点击下方电脑连接");
+        tvSub.setText("选择电脑连接");
         tvSub.setTextColor(cDim);
         tvSub.setTextSize(11);
         tvSub.setIncludeFontPadding(false);
@@ -472,14 +511,19 @@ public class MainActivity extends Activity {
         tvChip.setPadding(dp(9), dp(4), dp(9), dp(4));
         tvChip.setBackground(shape(tint(cWarn, 0.14f), 12));
         hero.addView(tvChip);
+    }
+
+    private void buildAudioBlock(LinearLayout parent) {
+        LinearLayout audioCard = card(parent, 20);
+        audioCard.addView(label("声音"));
 
         // 接收 / 发送 两个音频按钮
         LinearLayout audioRow = new LinearLayout(this);
         audioRow.setOrientation(LinearLayout.HORIZONTAL);
         LinearLayout.LayoutParams arlp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        arlp.topMargin = dp(12);
-        page.addView(audioRow, arlp);
+        arlp.topMargin = dp(4);
+        audioCard.addView(audioRow, arlp);
 
         btnMain = new Button(this);
         btnMain.setText("接收");
@@ -491,7 +535,7 @@ public class MainActivity extends Activity {
         btnMain.setStateListAnimator(null);
         btnMain.setElevation(dp(2));
         btnMain.setOnClickListener(v -> toggleAudio());
-        LinearLayout.LayoutParams bp = new LinearLayout.LayoutParams(0, dp(50), 1f);
+        LinearLayout.LayoutParams bp = new LinearLayout.LayoutParams(0, dp(46), 1f);
         audioRow.addView(btnMain, bp);
 
         btnUplink = new Button(this);
@@ -504,7 +548,7 @@ public class MainActivity extends Activity {
         btnUplink.setStateListAnimator(null);
         btnUplink.setElevation(dp(2));
         btnUplink.setOnClickListener(v -> toggleUplink());
-        LinearLayout.LayoutParams uplp = new LinearLayout.LayoutParams(0, dp(50), 1f);
+        LinearLayout.LayoutParams uplp = new LinearLayout.LayoutParams(0, dp(46), 1f);
         uplp.leftMargin = dp(8);
         audioRow.addView(btnUplink, uplp);
 
@@ -515,16 +559,16 @@ public class MainActivity extends Activity {
         levelBar.setProgressBackgroundTintList(android.content.res.ColorStateList.valueOf(cSoft));
         LinearLayout.LayoutParams lbp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(4));
-        lbp.topMargin = dp(12);
-        page.addView(levelBar, lbp);
+        lbp.topMargin = dp(10);
+        audioCard.addView(levelBar, lbp);
 
         tvStats = new TextView(this);
-        tvStats.setText("48 kHz · 10ms 低延迟 · 时延约 30–50ms");
+        tvStats.setText("48 kHz · 10ms 低延迟");
         tvStats.setTextColor(cDim);
         tvStats.setTextSize(10.5f);
         tvStats.setIncludeFontPadding(false);
-        tvStats.setPadding(dp(2), dp(6), 0, dp(2));
-        page.addView(tvStats);
+        tvStats.setPadding(0, dp(7), 0, 0);
+        audioCard.addView(tvStats);
 
         tvUp = new TextView(this);
         tvUp.setText("");
@@ -532,18 +576,20 @@ public class MainActivity extends Activity {
         tvUp.setTextSize(10.5f);
         tvUp.setIncludeFontPadding(false);
         tvUp.setVisibility(View.GONE);
-        tvUp.setPadding(dp(2), 0, 0, dp(2));
-        page.addView(tvUp);
+        tvUp.setPadding(0, dp(3), 0, dp(1));
+        audioCard.addView(tvUp);
+    }
 
+    private void buildConnBlock(LinearLayout parent) {
         // 连接方式卡片
-        LinearLayout connCard = card(page, 20);
-        connCard.addView(label("链路"));
+        LinearLayout connCard = card(parent, 20);
+        connCard.addView(label("连接"));
 
         chipRow = new LinearLayout(this);
         chipRow.setOrientation(LinearLayout.HORIZONTAL);
         LinearLayout.LayoutParams crp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        crp.topMargin = dp(9);
+        crp.topMargin = dp(7);
         connCard.addView(chipRow, crp);
         for (int i = 0; i < MODE_NAMES.length; i++) {
             final int m = i;
@@ -554,7 +600,7 @@ public class MainActivity extends Activity {
             chip.setGravity(Gravity.CENTER);
             chip.setIncludeFontPadding(false);
             chip.setPadding(0, 0, 0, 0);
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(36), 1f);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(34), 1f);
             if (i > 0) {
                 lp.leftMargin = dp(6);
             }
@@ -568,20 +614,20 @@ public class MainActivity extends Activity {
         actRow.setOrientation(LinearLayout.HORIZONTAL);
         LinearLayout.LayoutParams arp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        arp.topMargin = dp(10);
+        arp.topMargin = dp(9);
         connCard.addView(actRow, arp);
 
         Button switchPc = pill("扫描电脑", cSoft);
         switchPc.setTextColor(cText);
         switchPc.setTextSize(11.5f);
         switchPc.setOnClickListener(v -> refreshDeviceList());
-        LinearLayout.LayoutParams swlp = new LinearLayout.LayoutParams(0, dp(36), 1f);
+        LinearLayout.LayoutParams swlp = new LinearLayout.LayoutParams(0, dp(34), 1f);
         actRow.addView(switchPc, swlp);
 
         Button manual = pill("手动", cSoft);
         manual.setTextColor(cText);
         manual.setTextSize(11.5f);
-        LinearLayout.LayoutParams mlp = new LinearLayout.LayoutParams(0, dp(36), 1f);
+        LinearLayout.LayoutParams mlp = new LinearLayout.LayoutParams(0, dp(34), 1f);
         mlp.leftMargin = dp(8);
         actRow.addView(manual, mlp);
         manual.setOnClickListener(v -> showManualDialog());
@@ -591,7 +637,7 @@ public class MainActivity extends Activity {
         hintRow.setGravity(Gravity.CENTER_VERTICAL);
         LinearLayout.LayoutParams hrp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        hrp.topMargin = dp(8);
+        hrp.topMargin = dp(7);
         connCard.addView(hintRow, hrp);
 
         tvHint = new TextView(this);
@@ -607,16 +653,18 @@ public class MainActivity extends Activity {
         btnFix.setVisibility(View.GONE);
         btnFix.setOnClickListener(v -> openTetherSettings());
         hintRow.addView(btnFix);
+    }
 
+    private void buildDevicesBlock(LinearLayout parent) {
         // 可用电脑列表
         LinearLayout listHead = new LinearLayout(this);
         listHead.setOrientation(LinearLayout.HORIZONTAL);
         listHead.setGravity(Gravity.CENTER_VERTICAL);
         LinearLayout.LayoutParams lhlp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lhlp.topMargin = dp(8);
+        lhlp.topMargin = dp(1);
         lhlp.bottomMargin = dp(2);
-        page.addView(listHead, lhlp);
+        parent.addView(listHead, lhlp);
 
         tvScanStat = new TextView(this);
         tvScanStat.setText("电脑");
@@ -636,8 +684,7 @@ public class MainActivity extends Activity {
 
         llDevices = new LinearLayout(this);
         llDevices.setOrientation(LinearLayout.VERTICAL);
-        page.addView(llDevices);
-        return page;
+        parent.addView(llDevices);
     }
 
     private void pageTitle(LinearLayout page, String title, String sub) {
@@ -1071,6 +1118,27 @@ public class MainActivity extends Activity {
                 tvScanStat.setText(found.isEmpty() ? "未找到电脑" : "电脑 · " + found.size());
                 for (Net.Computer c : found) {
                     addDeviceRow(c, "127.0.0.1".equals(c.host) ? "USB" : "局域网");
+                }
+            });
+        }).start();
+    }
+
+    private void probeUsb() {
+        if (usbProbing || scanningDevices) {
+            return;
+        }
+        usbProbing = true;
+        new Thread(() -> {
+            boolean ok = Net.ping("127.0.0.1", DEFAULT_PORT, 350);
+            ui.post(() -> {
+                usbProbing = false;
+                if (ok) {
+                    if (!usbPresent && host == null && tab == 0) {
+                        usbPresent = true;
+                        refreshDeviceList();
+                    }
+                } else {
+                    usbPresent = false;
                 }
             });
         }).start();
@@ -1815,7 +1883,7 @@ public class MainActivity extends Activity {
         if (on) {
             tvUp.setText("发送：" + UplinkService.status + " · 帧 " + UplinkService.frames
                     + " · " + (UplinkService.bytes / 1024) + " KB"
-                    + " · 电平 " + UplinkService.level + "% · 时延约 30–50ms");
+                    + " · 电平 " + UplinkService.level + "%");
         } else if (hasMsg) {
             tvUp.setText("发送：" + UplinkService.status);
         }
@@ -1829,7 +1897,7 @@ public class MainActivity extends Activity {
 
         if (host == null) {
             if (!connecting) {
-                tvStats.setText("48 kHz · 10ms 低延迟 · 时延约 30–50ms");
+                tvStats.setText("48 kHz · 10ms 低延迟");
             }
         } else if (active) {
             tvStats.setText("48 kHz · 时延 ~" + AudioLinkService.latencyMs + "ms · 缓冲 "
