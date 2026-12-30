@@ -2256,7 +2256,8 @@ def setup_adb_reverse(port: int) -> str:
         return f"adb 调用失败: {exc}"
 
 
-def print_banner(port: int, inbox: Path, outbox: Path, adb_status: str) -> None:
+def print_banner(port: int, inbox: Path, outbox: Path, adb_status: str,
+                 disc_port: int | None = None) -> None:
     ips = lan_ips()
     print()
     print("=" * 60)
@@ -2274,7 +2275,7 @@ def print_banner(port: int, inbox: Path, outbox: Path, adb_status: str) -> None:
     if tip:
         print(f"  USB 网络共享: http://{tip}:{port}")
         print("    手机开「USB网络共享」即可自动发现，不需要 USB 调试")
-    print(f"  发现: UDP {port + 1}")
+    print(f"  发现: UDP {disc_port or (port + 1)}")
     print()
     print(f"  手机→电脑: {inbox}")
     print(f"  电脑→手机: {outbox}")
@@ -2729,10 +2730,37 @@ def open_existing_instance(port: int) -> bool:
     return True
 
 
+def tcp_port_free(host: str, port: int) -> bool:
+    """本机能否绑定该 TCP 端口。"""
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.bind((host, port))
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+def pick_free_port(host: str, start: int, tries: int = 100) -> int:
+    """从 start 起找一个可用的 TCP 端口。"""
+    for p in range(start, min(65535, start + tries)):
+        if tcp_port_free(host, p):
+            return p
+    raise RuntimeError(f"从 {start} 起找不到可用端口")
+
+
+DISCOVERY_PORT = 8766   # App 固定向 8766 广播发现包
+
+
 async def run(args: argparse.Namespace) -> None:
     global PLAIN_MODE
     if open_existing_instance(args.port):
         return
+    if not tcp_port_free(args.bind, args.port):
+        new_port = pick_free_port(args.bind, args.port + 1)
+        print(f"端口 {args.port} 已被其他程序占用，已自动改用端口 {new_port}", flush=True)
+        args.port = new_port
     base = Path(args.dir).resolve() if args.dir else Path(__file__).resolve().parent
     inbox = base / "手机上传"
     outbox = base / "发给手机"
@@ -2838,23 +2866,31 @@ async def run(args: argparse.Namespace) -> None:
             f"端口 {args.port} 已被其他程序占用（{exc}），请关闭占用程序，或用 --port 指定其他端口"
         ) from None
 
-    # UDP 自动发现（供 App 找到本机地址，局域网与蓝牙网络共享下都可用）
+    # UDP 自动发现：App 固定向 8766 广播，优先监听 8766（即使 HTTP 走了备用端口）；
+    # 8766 被占用时再退回 HTTP 端口 +1。
     disc = None
-    try:
-        disc, _ = await asyncio.get_running_loop().create_datagram_endpoint(
-            lambda: DiscoverProtocol(args.port, lambda: _dv(app)["pc"]),
-            local_addr=("0.0.0.0", args.port + 1),
-            allow_broadcast=True,
-        )
-    except OSError as exc:
-        log(f"UDP 自动发现未启动: {exc}")
+    disc_port = None
+    last_disc_exc: Exception | None = None
+    for dp in dict.fromkeys((DISCOVERY_PORT, args.port + 1)):
+        try:
+            disc, _ = await asyncio.get_running_loop().create_datagram_endpoint(
+                lambda: DiscoverProtocol(args.port, lambda: _dv(app)["pc"]),
+                local_addr=("0.0.0.0", dp),
+                allow_broadcast=True,
+            )
+            disc_port = dp
+            break
+        except OSError as exc:
+            last_disc_exc = exc
+    if disc is None:
+        log(f"UDP 自动发现未启动: {last_disc_exc}")
 
     adb_status = "已跳过（--no-adb）" if args.no_adb else setup_adb_reverse(args.port)
     app["adb"]["status"] = adb_status
     use_tui = (sys.stdout.isatty() or args.tui) and not args.plain
     PLAIN_MODE = not use_tui
     if not use_tui:
-        print_banner(args.port, inbox, outbox, adb_status)
+        print_banner(args.port, inbox, outbox, adb_status, disc_port)
     else:
         ips = app["lan_ips"]
         log(f"已启动，手机访问 http://{ips[0]}:{args.port}" if ips else "已启动（未检测到局域网地址）")
