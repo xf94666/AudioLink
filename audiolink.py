@@ -29,6 +29,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from collections import deque
 from pathlib import Path
 from urllib.parse import quote, unquote
@@ -196,6 +197,8 @@ class AudioPump:
         self.bytes = 0
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._fails = 0
+        self._restart_pending = False
 
     @property
     def active(self) -> bool:
@@ -209,10 +212,24 @@ class AudioPump:
             self._thread.join(timeout=2.0)
             if self._thread.is_alive():
                 return  # 旧线程尚未退干净，避免两个线程同时占用设备
-        self.error = ""
+        self._restart_pending = False
         self._stop.clear()
         self._thread = threading.Thread(target=self._capture, name="audiolink-capture", daemon=True)
         self._thread.start()
+
+    def _schedule_restart(self) -> None:
+        """采集线程异常退出后，在有手机/网页在听时自动重试（退避 0.8s → 5s）。"""
+        if self._restart_pending or not self.clients:
+            return
+        self._restart_pending = True
+        delay = min(5.0, 0.8 * (2 ** min(self._fails, 3)))
+        self._fails += 1
+        self.loop.call_later(delay, self._restart_tick)
+
+    def _restart_tick(self) -> None:
+        self._restart_pending = False
+        if self.clients and not self.active:
+            self.ensure_started()
 
     def set_frame_ms(self, ms: int) -> None:
         ms = 5 if ms <= 7 else (10 if ms <= 15 else 20)
@@ -268,6 +285,8 @@ class AudioPump:
             if mic is None:
                 raise RuntimeError(f"找不到 {speaker.name} 的 loopback 输入")
             self.device = mic.name
+            self.error = ""
+            self._fails = 0
 
             while not self._stop.is_set():
                 ms = self.frame_ms
@@ -285,8 +304,14 @@ class AudioPump:
                         pcm = self._to_pcm(data, np, nbytes)
                         self._push(pcm)
         except Exception as exc:  # 设备被占用/切换输出设备时会走到这里
-            self.error = f"{type(exc).__name__}: {exc}"
-            self.device = ""
+            if not self._stop.is_set():
+                self.error = f"{type(exc).__name__}: {exc}"
+                self.device = ""
+                log(f"电脑音频采集中断: {self.error}，稍后自动重试")
+                try:
+                    self.loop.call_soon_threadsafe(self._schedule_restart)
+                except RuntimeError:
+                    pass
         finally:
             self._stop.set()
             if com_owned:
@@ -674,6 +699,120 @@ def is_paired(app: web.Application, did: str, remote: str) -> bool:
 
 
 # --------------------------------------------------------------------------- #
+# 一键安装虚拟声卡（VB-Audio Virtual Cable）
+# --------------------------------------------------------------------------- #
+VBCABLE_URL = "https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack45.zip"
+_VBCABLE_CACHE = {"ts": 0.0, "present": False}
+
+
+def _vbcable_driver_present() -> bool:
+    """驱动文件是否已经落地（没重启前设备列表里可能还看不到 CABLE Input）。"""
+    if sys.platform != "win32":
+        return False
+    now = time.time()
+    if now - _VBCABLE_CACHE["ts"] < 5.0:
+        return bool(_VBCABLE_CACHE["present"])
+    present = False
+    try:
+        drivers = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "drivers"
+        present = any(p.name.lower().startswith("vbaudio_cable") for p in drivers.glob("vbaudio*"))
+    except OSError:
+        pass
+    _VBCABLE_CACHE.update({"ts": now, "present": present})
+    return present
+
+
+def vbcable_state(app: web.Application) -> dict:
+    """网页/终端面板显示用：idle / downloading / starting / installing / reboot / done / error。"""
+    st = app.setdefault("vbcable", {"phase": "idle", "msg": "", "ts": 0.0})
+    voice = app.get("voice") or {}
+    sink = voice.get("sink")
+    ready = bool(sink and sink.available())
+    if ready:
+        st.update({"phase": "done", "msg": ""})
+    elif _vbcable_driver_present() and st.get("phase") not in ("downloading", "starting", "installing"):
+        st.update({"phase": "reboot", "msg": "驱动已安装，重启电脑后才会出现 CABLE Input"})
+    return {"phase": st.get("phase", "idle"), "msg": st.get("msg", ""), "ready": ready}
+
+
+def prepare_vbcable(dest: Path) -> Path:
+    """下载官方 VB-Cable 安装包并解压，返回安装程序路径（不弹 UAC，方便测试）。"""
+    import urllib.request
+    import zipfile
+
+    dest.mkdir(parents=True, exist_ok=True)
+    zpath = dest / "VBCABLE_Driver_Pack.zip"
+    req = urllib.request.Request(VBCABLE_URL, headers={"User-Agent": "AudioLink/1.0"})
+    with urllib.request.urlopen(req, timeout=60) as resp, zpath.open("wb") as fh:
+        shutil.copyfileobj(resp, fh)
+    with zipfile.ZipFile(zpath) as zf:
+        for name in zf.namelist():
+            base = Path(name).name
+            if not base:
+                continue
+            with zf.open(name) as src, (dest / base).open("wb") as out:
+                shutil.copyfileobj(src, out)
+    for cand in ("VBCABLE_Setup_x64.exe", "VBCABLE_Setup.exe"):
+        exe = dest / cand
+        if exe.is_file():
+            return exe
+    raise RuntimeError("安装包里没找到 VBCABLE_Setup_x64.exe")
+
+
+def _elevate_vbcable(exe: Path, args: str = "-i -h") -> None:
+    import ctypes
+
+    ret = ctypes.windll.shell32.ShellExecuteW(None, "runas", str(exe), args, str(exe.parent), 1)
+    if ret <= 32:
+        raise RuntimeError("没有拿到管理员授权（弹窗被取消或被系统拒绝）")
+
+
+def _install_vbcable_worker(app: web.Application, dest: Path) -> None:
+    st = app["vbcable"]
+    try:
+        st.update({"phase": "downloading", "msg": "正在下载官方 VB-Cable 安装包…", "ts": time.time()})
+        exe = prepare_vbcable(dest)
+        st.update({"phase": "starting", "msg": "请在弹出的窗口点「是」允许安装…", "ts": time.time()})
+        _elevate_vbcable(exe)
+        st.update({"phase": "installing", "msg": "安装程序已启动，按提示完成；装完后重启电脑即可。", "ts": time.time()})
+        log("已拉起 VB-Cable 安装程序（需要在弹出的窗口点「是」）")
+        sink = (app.get("voice") or {}).get("sink")
+        deadline = time.time() + 600
+        while time.time() < deadline:
+            if sink and sink.available():
+                st.update({"phase": "done", "msg": ""})
+                log("虚拟声卡已就绪")
+                return
+            if _vbcable_driver_present():
+                st.update({"phase": "reboot", "msg": "驱动已安装，请重启电脑；重启后 CABLE Input 才会出现"})
+                log("虚拟声卡驱动已安装，重启电脑后生效")
+                return
+            time.sleep(2)
+    except Exception as exc:
+        st.update({"phase": "error", "msg": f"安装失败：{exc}", "ts": time.time()})
+        log(f"安装虚拟声卡失败: {exc}")
+
+
+def start_vbcable_install(app: web.Application, base: Path) -> tuple[bool, str]:
+    """开始一键安装（后台下载 + 拉起管理员安装）；返回（是否已启动/已完成, 提示）。"""
+    if sys.platform != "win32":
+        return False, "一键安装只支持 Windows，请手动安装虚拟声卡"
+    st = app["vbcable"]
+    if st.get("phase") in ("downloading", "starting", "installing"):
+        return True, "正在安装中，请留意桌面上的权限确认弹窗"
+    sink = (app.get("voice") or {}).get("sink")
+    if sink and sink.available():
+        return False, "虚拟声卡已经装好"
+    if _vbcable_driver_present():
+        return False, "驱动已安装，重启电脑后生效"
+    dest = Path(os.environ.get("TEMP") or str(base)) / "audiolink-vbcable"
+    st.update({"phase": "downloading", "msg": "正在准备安装…", "ts": time.time()})
+    threading.Thread(target=_install_vbcable_worker, args=(app, dest), daemon=True,
+                     name="audiolink-vbcable").start()
+    return True, "正在下载并打开安装程序，请在弹出的窗口点「是」"
+
+
+# --------------------------------------------------------------------------- #
 # 文件工具
 # --------------------------------------------------------------------------- #
 def fix_filename(raw: str) -> str:
@@ -770,7 +909,9 @@ async def api_state(request: web.Request) -> web.Response:
             "voice_error": (request.app.get("voice") or {}).get("error", ""),
             "voice_ready": bool((request.app.get("voice") or {}).get("sink") and (request.app.get("voice") or {})["sink"].available()),
             "voice_device": (request.app.get("voice") or {}).get("sink").device if (request.app.get("voice") or {}).get("sink") else "",
+            "voice_device_hint": (request.app.get("voice") or {}).get("device_hint", ""),
             "voice_hotkey": (request.app.get("voice") or {}).get("hotkey", ""),
+            "vbcable": vbcable_state(request.app),
             "pair_pending": len((request.app.get("pair") or {}).get("pending", {})),
         }
     )
@@ -1006,6 +1147,14 @@ async def api_pair(request: web.Request) -> web.Response:
     return web.json_response({"ok": True})
 
 
+async def api_install_vbcable(request: web.Request) -> web.Response:
+    """一键下载并安装 VB-Cable 虚拟声卡（会弹 Windows 管理员确认）。"""
+    app = request.app
+    base = app.get("base") or (Path(os.environ.get("TEMP") or "."))
+    started, msg = start_vbcable_install(app, base)
+    return web.json_response({"ok": True, "started": started, "msg": msg, "state": vbcable_state(app)})
+
+
 async def api_select(request: web.Request) -> web.Response:
     try:
         data = await request.json()
@@ -1072,6 +1221,12 @@ async def api_files(request: web.Request) -> web.Response:
     return web.json_response({"files": items})
 
 
+def _commit_upload(tmp: Path, folder: Path, name: str) -> Path:
+    final = unique_path(folder, name)
+    os.replace(tmp, final)
+    return final
+
+
 async def api_upload(request: web.Request) -> web.Response:
     inbox: Path = request.app["inbox"]
     reader = await request.multipart()
@@ -1082,15 +1237,33 @@ async def api_upload(request: web.Request) -> web.Response:
             break
         if part.name != "file" or not part.filename:
             continue
-        dest = unique_path(inbox, safe_name(part.filename))
+        name = safe_name(part.filename)
+        tmp = inbox / f".audiolink-{uuid.uuid4().hex}.part"
         size = 0
-        with dest.open("wb") as fh:
+        fh = None
+        try:
+            # 先写隐藏的 .part 临时文件，写完再原子改名；写盘放到线程里，避免大文件卡住音频转发
+            fh = await asyncio.to_thread(tmp.open, "wb")
             while True:
                 chunk = await part.read_chunk(1 << 20)
                 if not chunk:
                     break
-                fh.write(chunk)
+                await asyncio.to_thread(fh.write, chunk)
                 size += len(chunk)
+            await asyncio.to_thread(fh.close)
+            fh = None
+            dest = await asyncio.to_thread(_commit_upload, tmp, inbox, name)
+        except BaseException:
+            if fh is not None:
+                try:
+                    fh.close()
+                except OSError:
+                    pass
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
         saved.append({"name": dest.name, "size": size, "path": str(dest)})
         log(f"收到文件: {dest.name} ({size / 1024:.1f} KB) 来自 {request.remote}")
     return web.json_response({"ok": True, "saved": saved})
@@ -1438,7 +1611,7 @@ textarea:focus{border-color:var(--acc)}
       <button class="lvbtn modebtn" data-lv="full">完整分项</button>
     </div>
     <div class="mono" id="ainfo" style="margin-top:8px"></div>
-    <div class="note" style="margin-top:8px">保持本页在前台、屏幕常亮；熄屏后浏览器会暂停音频。</div>
+    <div class="note" style="margin-top:8px">请保持本页在前台；浏览器在局域网 HTTP 下无法自动保持屏幕常亮，建议把自动锁屏调长，锁屏收听请用 App。</div>
   </div>
   <div class="card">
     <h2>手机音频 → 电脑</h2>
@@ -1448,6 +1621,16 @@ textarea:focus{border-color:var(--acc)}
     </div>
     <div class="note" style="margin-top:10px">在手机 App 里点「让电脑听手机」并允许投音，手机正在播放的声音就会从这台电脑的扬声器出来。</div>
   </div>
+</div>
+
+<div class="card" style="margin-bottom:14px">
+  <h2>手机麦克风 → 电脑（按住说话）</h2>
+  <div class="row between">
+    <span class="status"><span class="dot" id="vdot"></span><span id="vstat">检查中…</span></span>
+    <button class="primary" id="vinstall" style="display:none">安装虚拟声卡</button>
+  </div>
+  <div class="note" id="vmsg" style="margin-top:8px"></div>
+  <div class="note" style="margin-top:6px">手机「音频」页按住「按住说话」：手机麦克风 → 虚拟声卡 <span class="mono">CABLE Input</span> → 自动按住/松开电脑语音输入快捷键。</div>
 </div>
 
 <div class="grid two" style="margin-bottom:14px">
@@ -1793,10 +1976,55 @@ $('#refresh').onclick = loadFiles;
 loadFiles();
 setInterval(loadFiles, 15000);
 
+/* ---------------- 手机麦克风 -> 电脑 ---------------- */
+function updateVoice(d) {
+  const vb = d.vbcable || {};
+  const phase = vb.phase || 'idle';
+  const ready = !!d.voice_ready;
+  const busy = phase === 'downloading' || phase === 'starting' || phase === 'installing';
+  $('#vdot').className = 'dot' + (d.voice_pressed ? ' warn' : (ready ? ' on' : ''));
+  if (d.voice_pressed) {
+    $('#vstat').textContent = '正在语音输入 · ' + (d.voice_hotkey || '') + ' 已按下';
+  } else if (ready) {
+    $('#vstat').textContent = '就绪 · 快捷键 ' + (d.voice_hotkey || '');
+  } else if (phase === 'reboot') {
+    $('#vstat').textContent = '驱动已安装，等待重启';
+  } else if (phase === 'error') {
+    $('#vstat').textContent = '虚拟声卡不可用';
+  } else if (busy) {
+    $('#vstat').textContent = '正在准备虚拟声卡…';
+  } else {
+    $('#vstat').textContent = '未找到虚拟声卡 ' + (d.voice_device_hint || 'CABLE Input');
+  }
+  const btn = $('#vinstall');
+  btn.style.display = (!ready && !busy) ? '' : 'none';
+  btn.textContent = phase === 'error' ? '重试安装虚拟声卡' : '安装虚拟声卡';
+  const msg = $('#vmsg');
+  if (vb.msg) {
+    msg.textContent = vb.msg;
+  } else if (ready) {
+    msg.textContent = d.voice_error ? ('电脑端提示：' + d.voice_error) : '虚拟声卡已就绪，可以按住说话了。';
+  } else {
+    msg.textContent = '需要先安装虚拟声卡：点右上角「安装虚拟声卡」，在弹出的窗口点「是」，装完重启电脑。';
+  }
+}
+$('#vinstall').onclick = async () => {
+  const btn = $('#vinstall');
+  btn.disabled = true;
+  try {
+    const r = await (await fetch('/api/install_vbcable', { method: 'POST' })).json();
+    $('#vmsg').textContent = r.msg || '';
+  } catch (e) {
+    $('#vmsg').textContent = '请求失败：' + e.message;
+  }
+  btn.disabled = false;
+};
+
 /* ---------------- 手机音频 -> 电脑 ---------------- */
 setInterval(async () => {
   try {
     const d = await (await fetch('/api/state', { cache: 'no-store' })).json();
+    updateVoice(d);
     const curMode = d.audio_mode || (d.frame_ms === 5 ? 'ultra' : (d.frame_ms === 20 ? 'standard' : 'low'));
     document.querySelectorAll('.modebtn:not(.lvbtn)').forEach(b => b.classList.toggle('on', b.dataset.mode === curMode));
     const on = !!d.uplink_active;
@@ -1834,14 +2062,14 @@ setInterval(async () => {
   } catch (e) {}
 }, 1000);
 
-/* 电脑端音频设备异常时提示 */
+/* 电脑端音频设备异常时提示（正在收听时也显示） */
 setInterval(async () => {
-  if (ctx) return;
   try {
     const d = await (await fetch('/api/state', { cache: 'no-store' })).json();
     if (d.error) setAudioState('电脑端音频异常：' + d.error, 'warn');
+    else if (ctx && d.audio_active) setAudioState('正在播放', 'on');
   } catch (e) {}
-}, 5000);
+}, 3000);
 </script>
 </body>
 </html>
@@ -2267,6 +2495,9 @@ class Tui:
             self.app["usb_tether"] = await asyncio.to_thread(lambda: tether_ip(True))
             self.app["lan_ips"] = lan_ips()
             log(f"已刷新设备 · {st}")
+        elif ch in ("i", "I"):
+            started, msg = start_vbcable_install(self.app, self.app.get("base") or Path(os.environ.get("TEMP") or "."))
+            log(msg)
         elif ch in ("y", "Y"):
             pend = sorted(self.app["pair"]["pending"].values(), key=lambda p: -p.get("seq", 0))
             if pend:
@@ -2436,7 +2667,11 @@ class Tui:
         else:
             ready = vsink.available() if vsink else False
             v_txt = "就绪" if ready else f"未找到 {voice.get('device_hint', '')}"
-            add(f"  {C_DIM}语音输入 手机按住说话 → {voice.get('hotkey', '')} · 虚拟声卡 {v_txt}{C_RESET}")
+            vb_msg = (vbcable_state(app).get("msg") or "")
+            if not ready and not vb_msg:
+                vb_msg = "按 i 一键安装"
+            tail = f" · {vb_msg}" if (not ready and vb_msg) else ""
+            add(f"  {C_DIM}语音输入 手机按住说话 → {voice.get('hotkey', '')} · 虚拟声卡 {v_txt}{tail}{C_RESET}")
         add()
 
         # 动态（最多 4 行）
@@ -2495,6 +2730,7 @@ async def run(args: argparse.Namespace) -> None:
         log(f"快捷键「{args.voice_hotkey}」格式不对（示例 Ctrl+Q），语音输入暂时不可用")
     app["inbox"] = inbox
     app["outbox"] = outbox
+    app["base"] = base
     app["uplinks"] = {}
     app["port"] = args.port
     app["phone_latency"] = {}
@@ -2528,6 +2764,7 @@ async def run(args: argparse.Namespace) -> None:
     app.router.add_post("/api/hello", api_hello)
     app.router.add_post("/api/select", api_select)
     app.router.add_post("/api/pair", api_pair)
+    app.router.add_post("/api/install_vbcable", api_install_vbcable)
     app.router.add_post("/api/mode", api_mode)
     app.router.add_post("/api/client_latency", api_client_latency)
     app.router.add_post("/api/latency_view", api_latency_view)
