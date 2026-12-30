@@ -67,13 +67,14 @@ public class MainActivity extends Activity {
     private int mode = MODE_AUTO;
     private String themeMode = "auto";
     private boolean autoReconnect = true;
+    private boolean manualDisconnect = false;
 
     private boolean night;
     private int cBg, cCard, cText, cDim, cAccent, cLine, cSoft, cOk, cWarn, cDanger, cOnAccent;
 
     private TextView tvChip, tvHero, tvSub, tvStats, tvUp, tvHint, tvSendStat, tvUpload, tvFiles, tvDev;
     private TextView tvThemeVal, tvScanStat, fabPerm;
-    private Button btnMain, btnFix, btnSend, btnUplink, btnScan;
+    private Button btnMain, btnFix, btnSend, btnUplink, btnScan, btnDisconnect;
     private Switch swAutoReconnect;
     private ProgressBar levelBar;
     private EditText etText;
@@ -125,7 +126,7 @@ public class MainActivity extends Activity {
         autoReconnect = getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean("autoreconnect", true);
         setContentView(buildUi());
         askNotificationPermission();
-        autoConnect();
+        refreshStatus();
     }
 
     @Override
@@ -133,9 +134,6 @@ public class MainActivity extends Activity {
         super.onResume();
         polling = true;
         ui.post(pollTask);
-        if (host == null && autoReconnect) {
-            autoConnect();
-        }
         if (tab == 0) {
             refreshDeviceList();
         }
@@ -170,30 +168,31 @@ public class MainActivity extends Activity {
             night = sysNight;
         }
         if (night) {
-            cBg = Color.parseColor("#0B0D12");
-            cCard = Color.parseColor("#141A24");
-            cText = Color.parseColor("#EEF2F8");
-            cDim = Color.parseColor("#8A96A8");
-            cAccent = Color.parseColor("#5B8DEF");
-            cLine = Color.parseColor("#232C3B");
-            cSoft = Color.parseColor("#1E2735");
-            cOk = Color.parseColor("#3DDC97");
-            cWarn = Color.parseColor("#F6B54B");
-            cDanger = Color.parseColor("#F26B63");
+            cBg = Color.parseColor("#080C14");
+            cCard = Color.parseColor("#111827");
+            cText = Color.parseColor("#F3F6FC");
+            cDim = Color.parseColor("#919EB5");
+            cAccent = Color.parseColor("#6B8DFF");
+            cLine = Color.parseColor("#222E44");
+            cSoft = Color.parseColor("#1A2436");
+            cOk = Color.parseColor("#34D399");
+            cWarn = Color.parseColor("#FBBF24");
+            cDanger = Color.parseColor("#F87171");
             cOnAccent = Color.WHITE;
         } else {
-            cBg = Color.parseColor("#EEF2F8");
+            cBg = Color.parseColor("#F3F5FA");
             cCard = Color.parseColor("#FFFFFF");
-            cText = Color.parseColor("#10151D");
-            cDim = Color.parseColor("#6B7688");
-            cAccent = Color.parseColor("#2F6BE8");
-            cLine = Color.parseColor("#E4E9F2");
-            cSoft = Color.parseColor("#EEF2F8");
-            cOk = Color.parseColor("#0FA66B");
-            cWarn = Color.parseColor("#B87908");
-            cDanger = Color.parseColor("#D24A42");
+            cText = Color.parseColor("#111827");
+            cDim = Color.parseColor("#6B7280");
+            cAccent = Color.parseColor("#3B6EF6");
+            cLine = Color.parseColor("#E5EAF2");
+            cSoft = Color.parseColor("#F4F7FC");
+            cOk = Color.parseColor("#10B981");
+            cWarn = Color.parseColor("#F59E0B");
+            cDanger = Color.parseColor("#EF4444");
             cOnAccent = Color.WHITE;
         }
+        cAccent2 = night ? Color.parseColor("#A78BFA") : Color.parseColor("#7C5CFF");
     }
 
     private void chooseTheme() {
@@ -225,6 +224,25 @@ public class MainActivity extends Activity {
         return g;
     }
 
+    private GradientDrawable gradient(int c1, int c2, int radiusDp) {
+        GradientDrawable g = new GradientDrawable(GradientDrawable.Orientation.TL_BR, new int[]{c1, c2});
+        g.setCornerRadius(dp(radiusDp));
+        return g;
+    }
+
+    private GradientDrawable accentGradient(int radiusDp) {
+        return gradient(cAccent, mix(cAccent, cAccent2, 0.55f), radiusDp);
+    }
+
+    private int mix(int a, int b, float f) {
+        return Color.rgb(
+                (int) (Color.red(a) + (Color.red(b) - Color.red(a)) * f),
+                (int) (Color.green(a) + (Color.green(b) - Color.green(a)) * f),
+                (int) (Color.blue(a) + (Color.blue(b) - Color.blue(a)) * f));
+    }
+
+    private int cAccent2;
+
     private Typeface medium() {
         return Typeface.create("sans-serif-medium", Typeface.NORMAL);
     }
@@ -232,23 +250,84 @@ public class MainActivity extends Activity {
 // ------------------------------------------------------------------ UI
     private View buildUi() {
         FrameLayout rootFrame = new FrameLayout(this);
-        rootFrame.setBackgroundColor(cBg);
+        GradientDrawable pageBg = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{cBg, mix(cBg, cAccent, 0.06f)});
+        rootFrame.setBackground(pageBg);
 
         LinearLayout column = new LinearLayout(this);
         column.setOrientation(LinearLayout.VERTICAL);
         rootFrame.addView(column, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-        // 顶部图标标签栏（参考 Wi-Fi Direct Cable 风格）
+        int screenW = getResources().getDisplayMetrics().widthPixels;
+        int contentW = Math.min(screenW - dp(24), dp(760));
+        if (contentW < dp(240)) {
+            contentW = Math.max(dp(220), screenW - dp(16));
+        }
+
+        // 顶部品牌栏
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(
+                contentW, ViewGroup.LayoutParams.WRAP_CONTENT);
+        hlp.gravity = Gravity.CENTER_HORIZONTAL;
+        hlp.topMargin = dp(12);
+        hlp.bottomMargin = dp(10);
+        column.addView(header, hlp);
+
+        TextView logo = new TextView(this);
+        logo.setText("A");
+        logo.setTextColor(Color.WHITE);
+        logo.setTextSize(18);
+        logo.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        logo.setGravity(Gravity.CENTER);
+        logo.setIncludeFontPadding(false);
+        logo.setBackground(accentGradient(13));
+        logo.setElevation(dp(2));
+        header.addView(logo, new LinearLayout.LayoutParams(dp(38), dp(38)));
+
+        LinearLayout brandText = new LinearLayout(this);
+        brandText.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams btlp = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        btlp.leftMargin = dp(11);
+        header.addView(brandText, btlp);
+
+        TextView brand = new TextView(this);
+        brand.setText("AudioLink");
+        brand.setTextColor(cText);
+        brand.setTextSize(16.5f);
+        brand.setTypeface(medium());
+        brand.setIncludeFontPadding(false);
+        brandText.addView(brand);
+
+        TextView slogan = new TextView(this);
+        slogan.setText("声音互传");
+        slogan.setTextColor(cDim);
+        slogan.setTextSize(10.5f);
+        slogan.setIncludeFontPadding(false);
+        slogan.setPadding(0, dp(3), 0, 0);
+        brandText.addView(slogan);
+
+        TextView badge = new TextView(this);
+        badge.setText("本地");
+        badge.setTextColor(cDim);
+        badge.setTextSize(9.5f);
+        badge.setTypeface(medium());
+        badge.setPadding(dp(9), dp(4), dp(9), dp(4));
+        badge.setBackground(shapeStroke(cCard, cLine, 12));
+        header.addView(badge);
+
+        // 顶部胶囊标签栏
         LinearLayout tabBar = new LinearLayout(this);
         tabBar.setOrientation(LinearLayout.HORIZONTAL);
         tabBar.setBackground(shapeStroke(cCard, cLine, 18));
         tabBar.setPadding(dp(4), dp(4), dp(4), dp(4));
+        tabBar.setElevation(dp(1));
         LinearLayout.LayoutParams tblp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        tblp.leftMargin = dp(14);
-        tblp.rightMargin = dp(14);
-        tblp.topMargin = dp(10);
+                contentW, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tblp.gravity = Gravity.CENTER_HORIZONTAL;
         column.addView(tabBar, tblp);
 
         String[] tabGlyphs = {"⇄", "✎", "▤", "⚙"};
@@ -257,15 +336,15 @@ public class MainActivity extends Activity {
         for (int i = 0; i < 4; i++) {
             final int idx = i;
             TextView tab = new TextView(this);
-            tab.setText(tabGlyphs[i] + "\n" + tabNames[i]);
+            tab.setText(tabGlyphs[i]);
+            tab.setContentDescription(tabNames[i]);
             tab.setGravity(Gravity.CENTER);
-            tab.setTextSize(10);
-            tab.setLineSpacing(0, 0.95f);
+            tab.setTextSize(16);
             tab.setIncludeFontPadding(false);
             tab.setTypeface(medium());
-            tab.setPadding(0, dp(7), 0, dp(7));
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,
-                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            tab.setSingleLine(true);
+            tab.setPadding(0, 0, 0, 0);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(40), 1f);
             if (i > 0) {
                 lp.leftMargin = dp(4);
             }
@@ -277,15 +356,24 @@ public class MainActivity extends Activity {
         ScrollView scroll = new ScrollView(this);
         scroll.setFillViewport(true);
         scroll.setClipToPadding(false);
+        scroll.setVerticalScrollBarEnabled(false);
         LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
         column.addView(scroll, slp);
 
+        LinearLayout shell = new LinearLayout(this);
+        shell.setOrientation(LinearLayout.VERTICAL);
+        shell.setGravity(Gravity.CENTER_HORIZONTAL);
+        shell.setPadding(0, dp(14), 0, dp(88));
+        scroll.addView(shell, new ScrollView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
         contentHost = new LinearLayout(this);
         contentHost.setOrientation(LinearLayout.VERTICAL);
-        contentHost.setPadding(dp(14), dp(10), dp(14), dp(88));
-        scroll.addView(contentHost, new ScrollView.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        contentHost.setPadding(0, 0, 0, 0);
+        LinearLayout.LayoutParams chlp = new LinearLayout.LayoutParams(
+                contentW, ViewGroup.LayoutParams.WRAP_CONTENT);
+        shell.addView(contentHost, chlp);
 
         pages = new View[4];
         pages[0] = buildConnectPage();
@@ -297,18 +385,19 @@ public class MainActivity extends Activity {
         }
 
         fabPerm = new TextView(this);
-        fabPerm.setText("权限助手");
-        fabPerm.setTextColor(cOnAccent);
-        fabPerm.setTextSize(11);
+        fabPerm.setText("权限");
+        fabPerm.setContentDescription("权限助手");
+        fabPerm.setTextColor(Color.WHITE);
+        fabPerm.setTextSize(11.5f);
         fabPerm.setTypeface(medium());
         fabPerm.setGravity(Gravity.CENTER);
-        fabPerm.setBackground(shape(cAccent, 22));
-        fabPerm.setElevation(dp(4));
-        fabPerm.setPadding(dp(14), 0, dp(14), 0);
+        fabPerm.setBackground(accentGradient(22));
+        fabPerm.setElevation(dp(5));
+        fabPerm.setPadding(dp(17), 0, dp(17), 0);
         FrameLayout.LayoutParams fabLp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, dp(42));
         fabLp.gravity = Gravity.BOTTOM | Gravity.END;
-        fabLp.rightMargin = dp(16);
+        fabLp.rightMargin = dp(18);
         fabLp.bottomMargin = dp(18);
         rootFrame.addView(fabPerm, fabLp);
         fabPerm.setOnClickListener(v -> showPermissionDialog());
@@ -326,56 +415,72 @@ public class MainActivity extends Activity {
         LinearLayout page = new LinearLayout(this);
         page.setOrientation(LinearLayout.VERTICAL);
 
-        // 状态横幅
+        // 状态主卡
         LinearLayout hero = new LinearLayout(this);
         hero.setOrientation(LinearLayout.HORIZONTAL);
         hero.setGravity(Gravity.CENTER_VERTICAL);
-        hero.setBackground(shapeStroke(tint(cAccent, 0.16f), tint(cAccent, 0.35f), 16));
-        hero.setPadding(dp(14), dp(13), dp(14), dp(13));
+        GradientDrawable heroBg = gradient(mix(cCard, cAccent, 0.16f),
+                mix(cCard, cAccent2, 0.12f), 22);
+        heroBg.setStroke(dp(1), tint(cAccent, 0.26f));
+        hero.setBackground(heroBg);
+        hero.setPadding(dp(15), dp(15), dp(15), dp(15));
+        hero.setElevation(dp(1));
         page.addView(hero);
+
+        TextView heroIcon = new TextView(this);
+        heroIcon.setText("♪");
+        heroIcon.setTextColor(Color.WHITE);
+        heroIcon.setTextSize(20);
+        heroIcon.setGravity(Gravity.CENTER);
+        heroIcon.setIncludeFontPadding(false);
+        heroIcon.setBackground(accentGradient(14));
+        hero.addView(heroIcon, new LinearLayout.LayoutParams(dp(44), dp(44)));
 
         LinearLayout heroText = new LinearLayout(this);
         heroText.setOrientation(LinearLayout.VERTICAL);
-        hero.addView(heroText, new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        LinearLayout.LayoutParams htlp = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        htlp.leftMargin = dp(12);
+        hero.addView(heroText, htlp);
 
         tvHero = new TextView(this);
-        tvHero.setText("正在搜索电脑…");
+        tvHero.setText("未连接");
         tvHero.setTextColor(cText);
-        tvHero.setTextSize(17);
+        tvHero.setTextSize(18);
         tvHero.setTypeface(medium());
         tvHero.setIncludeFontPadding(false);
-        tvHero.setLineSpacing(0, 1.0f);
+        tvHero.setLineSpacing(0, 1.05f);
         heroText.addView(tvHero);
 
         tvSub = new TextView(this);
-        tvSub.setText("自动发现，不用填地址");
+        tvSub.setText("点击下方电脑连接");
         tvSub.setTextColor(cDim);
-        tvSub.setTextSize(10.5f);
+        tvSub.setTextSize(11);
         tvSub.setIncludeFontPadding(false);
         tvSub.setPadding(0, dp(4), 0, 0);
         heroText.addView(tvSub);
 
         tvChip = new TextView(this);
-        tvChip.setText("搜索中");
+        tvChip.setText("未连接");
         tvChip.setTextSize(10);
-        tvChip.setTextColor(cDim);
+        tvChip.setTextColor(cWarn);
         tvChip.setTypeface(medium());
-        tvChip.setPadding(dp(8), dp(3), dp(8), dp(3));
-        tvChip.setBackground(shape(cSoft, 12));
+        tvChip.setPadding(dp(9), dp(4), dp(9), dp(4));
+        tvChip.setBackground(shape(tint(cWarn, 0.14f), 12));
         hero.addView(tvChip);
 
-        // 主按钮：开始 / 停止收听
+        // 播放主按钮
         btnMain = new Button(this);
-        btnMain.setText("开始收听");
-        btnMain.setTextSize(14);
+        btnMain.setText("▶ 收听");
+        btnMain.setTextSize(14.5f);
         btnMain.setTextColor(cOnAccent);
         btnMain.setTypeface(medium());
         btnMain.setLetterSpacing(0.03f);
-        btnMain.setBackground(shape(cAccent, 23));
+        btnMain.setBackground(accentGradient(25));
         btnMain.setStateListAnimator(null);
+        btnMain.setElevation(dp(2));
         LinearLayout.LayoutParams bp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(46));
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(50));
         bp.topMargin = dp(12);
         page.addView(btnMain, bp);
         btnMain.setOnClickListener(v -> toggleAudio());
@@ -386,93 +491,77 @@ public class MainActivity extends Activity {
         levelBar.setProgressTintList(android.content.res.ColorStateList.valueOf(cAccent));
         levelBar.setProgressBackgroundTintList(android.content.res.ColorStateList.valueOf(cSoft));
         LinearLayout.LayoutParams lbp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(3));
-        lbp.topMargin = dp(10);
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(4));
+        lbp.topMargin = dp(12);
         page.addView(levelBar, lbp);
 
         tvStats = new TextView(this);
-        tvStats.setText("48 kHz · 立体声");
+        tvStats.setText("48 kHz · 10ms 低延迟");
         tvStats.setTextColor(cDim);
         tvStats.setTextSize(10.5f);
         tvStats.setIncludeFontPadding(false);
-        tvStats.setPadding(0, dp(5), 0, 0);
+        tvStats.setPadding(dp(2), dp(6), 0, dp(2));
         page.addView(tvStats);
 
-        // 反向音频按钮
+        // 反向音频卡片
+        LinearLayout upCard = card(page, 20);
+        LinearLayout upHead = new LinearLayout(this);
+        upHead.setOrientation(LinearLayout.HORIZONTAL);
+        upHead.setGravity(Gravity.CENTER_VERTICAL);
+        upCard.addView(upHead);
+
+        TextView upIcon = new TextView(this);
+        upIcon.setText("⇄");
+        upIcon.setTextColor(cAccent);
+        upIcon.setTextSize(14);
+        upIcon.setGravity(Gravity.CENTER);
+        upIcon.setIncludeFontPadding(false);
+        upIcon.setBackground(shape(tint(cAccent, 0.12f), 10));
+        upHead.addView(upIcon, new LinearLayout.LayoutParams(dp(30), dp(30)));
+
+        TextView upTitle = new TextView(this);
+        upTitle.setText("手机声音 → 电脑");
+        upTitle.setTextColor(cText);
+        upTitle.setTextSize(12.5f);
+        upTitle.setTypeface(medium());
+        upTitle.setIncludeFontPadding(false);
+        LinearLayout.LayoutParams utlp = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        utlp.leftMargin = dp(10);
+        upHead.addView(upTitle, utlp);
+
         btnUplink = new Button(this);
-        btnUplink.setText("让电脑听手机");
+        btnUplink.setText("开启");
         btnUplink.setTextSize(12.5f);
         btnUplink.setTypeface(medium());
         btnUplink.setTextColor(cText);
-        btnUplink.setBackground(shapeStroke(cBg, cLine, 14));
+        btnUplink.setBackground(shapeStroke(cSoft, cLine, 14));
         btnUplink.setStateListAnimator(null);
         LinearLayout.LayoutParams up = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(40));
-        up.topMargin = dp(12);
-        page.addView(btnUplink, up);
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(42));
+        up.topMargin = dp(10);
+        upCard.addView(btnUplink, up);
         btnUplink.setOnClickListener(v -> toggleUplink());
 
         tvUp = new TextView(this);
-        tvUp.setText("手机在放的声音，可以从电脑扬声器出来");
+        tvUp.setText("手机声音从电脑播放");
         tvUp.setTextColor(cDim);
         tvUp.setTextSize(10.5f);
         tvUp.setIncludeFontPadding(false);
-        tvUp.setPadding(0, dp(5), 0, 0);
-        page.addView(tvUp);
+        tvUp.setLineSpacing(0, 1.15f);
+        tvUp.setPadding(0, dp(7), 0, 0);
+        upCard.addView(tvUp);
 
-        // 换电脑 / 手动地址
-        LinearLayout actRow = new LinearLayout(this);
-        actRow.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout.LayoutParams arp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        arp.topMargin = dp(12);
-        page.addView(actRow, arp);
+        // 连接方式卡片
+        LinearLayout connCard = card(page, 20);
+        connCard.addView(label("链路"));
 
-        Button switchPc = pill("换电脑 / 重新搜索", cSoft);
-        switchPc.setTextColor(cText);
-        switchPc.setTextSize(11.5f);
-        switchPc.setOnClickListener(v -> choosePc());
-        LinearLayout.LayoutParams swlp = new LinearLayout.LayoutParams(0, dp(34), 1f);
-        actRow.addView(switchPc, swlp);
-
-        Button manual = pill("手动地址", cSoft);
-        manual.setTextColor(cText);
-        manual.setTextSize(11.5f);
-        LinearLayout.LayoutParams mlp = new LinearLayout.LayoutParams(0, dp(34), 1f);
-        mlp.leftMargin = dp(8);
-        actRow.addView(manual, mlp);
-        manual.setOnClickListener(v -> showManualDialog());
-
-        // 提示 + 一键处理
-        LinearLayout hintRow = new LinearLayout(this);
-        hintRow.setOrientation(LinearLayout.HORIZONTAL);
-        hintRow.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout.LayoutParams hrp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        hrp.topMargin = dp(8);
-        page.addView(hintRow, hrp);
-
-        tvHint = new TextView(this);
-        tvHint.setText("");
-        tvHint.setTextColor(cDim);
-        tvHint.setTextSize(10.5f);
-        tvHint.setIncludeFontPadding(false);
-        hintRow.addView(tvHint, new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-        btnFix = pill("去开启", cAccent);
-        btnFix.setTextSize(11);
-        btnFix.setVisibility(View.GONE);
-        btnFix.setOnClickListener(v -> openTetherSettings());
-        hintRow.addView(btnFix);
-
-        // 连接方式
         chipRow = new LinearLayout(this);
         chipRow.setOrientation(LinearLayout.HORIZONTAL);
         LinearLayout.LayoutParams crp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        crp.topMargin = dp(12);
-        page.addView(chipRow, crp);
+        crp.topMargin = dp(9);
+        connCard.addView(chipRow, crp);
         for (int i = 0; i < MODE_NAMES.length; i++) {
             final int m = i;
             TextView chip = new TextView(this);
@@ -480,9 +569,9 @@ public class MainActivity extends Activity {
             chip.setTextSize(11);
             chip.setTypeface(medium());
             chip.setGravity(Gravity.CENTER);
-            chip.setPadding(0, dp(7), 0, dp(7));
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,
-                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            chip.setIncludeFontPadding(false);
+            chip.setPadding(0, 0, 0, 0);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(36), 1f);
             if (i > 0) {
                 lp.leftMargin = dp(6);
             }
@@ -492,58 +581,130 @@ public class MainActivity extends Activity {
         }
         paintChips();
 
-        // 可用电脑列表（多台电脑时可明确选择）
+        LinearLayout actRow = new LinearLayout(this);
+        actRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams arp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        arp.topMargin = dp(10);
+        connCard.addView(actRow, arp);
+
+        Button switchPc = pill("扫描电脑", cSoft);
+        switchPc.setTextColor(cText);
+        switchPc.setTextSize(11.5f);
+        switchPc.setOnClickListener(v -> refreshDeviceList());
+        LinearLayout.LayoutParams swlp = new LinearLayout.LayoutParams(0, dp(36), 1f);
+        actRow.addView(switchPc, swlp);
+
+        Button manual = pill("手动", cSoft);
+        manual.setTextColor(cText);
+        manual.setTextSize(11.5f);
+        LinearLayout.LayoutParams mlp = new LinearLayout.LayoutParams(0, dp(36), 1f);
+        mlp.leftMargin = dp(8);
+        actRow.addView(manual, mlp);
+        manual.setOnClickListener(v -> showManualDialog());
+
+        btnDisconnect = pill("断开连接", cSoft);
+        btnDisconnect.setTextSize(11.5f);
+        btnDisconnect.setTextColor(cDanger);
+        btnDisconnect.setBackground(shapeStroke(tint(cDanger, 0.08f), tint(cDanger, 0.35f), 16));
+        btnDisconnect.setVisibility(View.GONE);
+        btnDisconnect.setOnClickListener(v -> disconnectAll());
+        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(36));
+        dlp.topMargin = dp(8);
+        connCard.addView(btnDisconnect, dlp);
+
+        LinearLayout hintRow = new LinearLayout(this);
+        hintRow.setOrientation(LinearLayout.HORIZONTAL);
+        hintRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams hrp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        hrp.topMargin = dp(8);
+        connCard.addView(hintRow, hrp);
+
+        tvHint = new TextView(this);
+        tvHint.setText("");
+        tvHint.setTextColor(cDim);
+        tvHint.setTextSize(10.5f);
+        tvHint.setIncludeFontPadding(false);
+        hintRow.addView(tvHint, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        btnFix = pill("开启", cAccent);
+        btnFix.setTextSize(11);
+        btnFix.setVisibility(View.GONE);
+        btnFix.setOnClickListener(v -> openTetherSettings());
+        hintRow.addView(btnFix);
+
+        // 可用电脑列表
         LinearLayout listHead = new LinearLayout(this);
         listHead.setOrientation(LinearLayout.HORIZONTAL);
         listHead.setGravity(Gravity.CENTER_VERTICAL);
         LinearLayout.LayoutParams lhlp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lhlp.topMargin = dp(16);
+        lhlp.topMargin = dp(8);
+        lhlp.bottomMargin = dp(2);
         page.addView(listHead, lhlp);
 
         tvScanStat = new TextView(this);
-        tvScanStat.setText("可用电脑");
+        tvScanStat.setText("电脑");
         tvScanStat.setTextColor(cDim);
-        tvScanStat.setTextSize(10.5f);
+        tvScanStat.setTextSize(11);
         tvScanStat.setTypeface(medium());
-        tvScanStat.setLetterSpacing(0.06f);
+        tvScanStat.setLetterSpacing(0.05f);
         listHead.addView(tvScanStat, new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        btnScan = pill("重新扫描", cSoft);
+        btnScan = pill("↻", cSoft);
+        btnScan.setContentDescription("刷新");
         btnScan.setTextColor(cDim);
-        btnScan.setTextSize(10.5f);
+        btnScan.setTextSize(13);
         btnScan.setOnClickListener(v -> refreshDeviceList());
         listHead.addView(btnScan);
 
         llDevices = new LinearLayout(this);
         llDevices.setOrientation(LinearLayout.VERTICAL);
-        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        dlp.topMargin = dp(8);
-        page.addView(llDevices, dlp);
+        page.addView(llDevices);
         return page;
+    }
+
+    private void pageTitle(LinearLayout page, String title, String sub) {
+        TextView t = new TextView(this);
+        t.setText(title);
+        t.setTextColor(cText);
+        t.setTextSize(17);
+        t.setTypeface(medium());
+        t.setIncludeFontPadding(false);
+        t.setPadding(dp(2), dp(2), 0, 0);
+        page.addView(t);
+
+        TextView s = new TextView(this);
+        s.setText(sub);
+        s.setTextColor(cDim);
+        s.setTextSize(10.5f);
+        s.setIncludeFontPadding(false);
+        s.setPadding(dp(2), dp(4), 0, dp(10));
+        page.addView(s);
     }
 
     // ------------------------------------------------------------------ 发送页
     private View buildSendPage() {
         LinearLayout page = new LinearLayout(this);
         page.setOrientation(LinearLayout.VERTICAL);
-
-        LinearLayout send = card(page, 16);
-        send.addView(label("发文字到电脑"));
+        pageTitle(page, "发送", "文字与文件");
+        LinearLayout send = card(page, 20);
 
         etText = new EditText(this);
-        etText.setHint("输入或粘贴文本…");
+        etText.setHint("输入文字…");
         etText.setHintTextColor(cDim);
         etText.setTextColor(cText);
         etText.setTextSize(12.5f);
         etText.setGravity(Gravity.TOP | Gravity.START);
-        etText.setMinLines(3);
+        etText.setMinLines(4);
         etText.setMaxLines(8);
         etText.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
-        etText.setBackground(shapeStroke(cBg, cLine, 12));
-        etText.setPadding(dp(10), dp(9), dp(10), dp(9));
+        etText.setBackground(shapeStroke(cSoft, cLine, 14));
+        etText.setPadding(dp(12), dp(11), dp(12), dp(11));
         LinearLayout.LayoutParams etp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         etp.topMargin = dp(8);
@@ -554,7 +715,7 @@ public class MainActivity extends Activity {
         sendRow.setGravity(Gravity.CENTER_VERTICAL);
         LinearLayout.LayoutParams srp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        srp.topMargin = dp(8);
+        srp.topMargin = dp(10);
         send.addView(sendRow, srp);
 
         tvSendStat = new TextView(this);
@@ -566,39 +727,55 @@ public class MainActivity extends Activity {
         btnSend = pill("发送", cAccent);
         btnSend.setTextSize(12);
         btnSend.setOnClickListener(v -> sendText());
-        sendRow.addView(btnSend);
+        LinearLayout.LayoutParams sblp = new LinearLayout.LayoutParams(dp(88), dp(36));
+        sendRow.addView(btnSend, sblp);
 
-        LinearLayout fileCard = card(page, 16);
-        fileCard.addView(label("发文件到电脑"));
+        LinearLayout fileCard = card(page, 20);
 
         LinearLayout fileRow = new LinearLayout(this);
         fileRow.setOrientation(LinearLayout.HORIZONTAL);
         fileRow.setGravity(Gravity.CENTER_VERTICAL);
         LinearLayout.LayoutParams frp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        frp.topMargin = dp(8);
+        frp.topMargin = dp(9);
         fileCard.addView(fileRow, frp);
 
+        TextView upIcon = new TextView(this);
+        upIcon.setText("↑");
+        upIcon.setTextColor(cAccent);
+        upIcon.setTextSize(16);
+        upIcon.setTypeface(medium());
+        upIcon.setGravity(Gravity.CENTER);
+        upIcon.setIncludeFontPadding(false);
+        upIcon.setBackground(shape(tint(cAccent, 0.12f), 12));
+        fileRow.addView(upIcon, new LinearLayout.LayoutParams(dp(38), dp(38)));
+
         tvUpload = new TextView(this);
-        tvUpload.setText("把手机里的文件传到电脑「手机上传」目录");
+        tvUpload.setText("传到电脑「手机上传」");
         tvUpload.setTextColor(cDim);
         tvUpload.setTextSize(11);
+        tvUpload.setLineSpacing(0, 1.1f);
         tvUpload.setIncludeFontPadding(false);
-        fileRow.addView(tvUpload, new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        LinearLayout.LayoutParams tulp = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        tulp.leftMargin = dp(10);
+        fileRow.addView(tvUpload, tulp);
 
-        Button pick = pill("选择文件", cSoft);
+        Button pick = pill("选择", cSoft);
         pick.setTextColor(cText);
         pick.setTextSize(12);
         pick.setOnClickListener(v -> pickFile());
-        fileRow.addView(pick);
+        LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(36));
+        plp.leftMargin = dp(8);
+        fileRow.addView(pick, plp);
 
         TextView tip = new TextView(this);
-        tip.setText("同一 WiFi / USB / 蓝牙均可连接；开始收听后可锁屏，前台服务会保持连接。");
+        tip.setText("WiFi / USB / 蓝牙 · 可锁屏后台");
         tip.setTextColor(cDim);
         tip.setTextSize(10.5f);
-        tip.setLineSpacing(0, 1.1f);
-        tip.setPadding(dp(2), dp(4), dp(2), 0);
+        tip.setLineSpacing(0, 1.15f);
+        tip.setPadding(dp(4), dp(4), dp(4), 0);
         page.addView(tip);
         return page;
     }
@@ -607,26 +784,27 @@ public class MainActivity extends Activity {
     private View buildFilesPage() {
         LinearLayout page = new LinearLayout(this);
         page.setOrientation(LinearLayout.VERTICAL);
+        pageTitle(page, "文件", "「发给手机」");
 
-        LinearLayout listCard = card(page, 16);
+        LinearLayout listCard = card(page, 20);
         LinearLayout listHead = new LinearLayout(this);
         listHead.setOrientation(LinearLayout.HORIZONTAL);
         listHead.setGravity(Gravity.CENTER_VERTICAL);
         listCard.addView(listHead);
-        listHead.addView(label("电脑里的文件"), new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        listHead.addView(new View(this), new LinearLayout.LayoutParams(0, dp(1), 1f));
 
-        Button refresh = pill("刷新", cSoft);
+        Button refresh = pill("↻", cSoft);
+        refresh.setContentDescription("刷新");
         refresh.setTextColor(cText);
-        refresh.setTextSize(11);
+        refresh.setTextSize(13);
         refresh.setOnClickListener(v -> refreshFiles());
         listHead.addView(refresh);
 
         tvFiles = new TextView(this);
         tvFiles.setTextColor(cDim);
         tvFiles.setTextSize(10.5f);
-        tvFiles.setPadding(0, dp(8), 0, 0);
-        tvFiles.setText("等待连接…");
+        tvFiles.setPadding(0, dp(8), 0, dp(2));
+        tvFiles.setText("未连接");
         listCard.addView(tvFiles);
 
         llFiles = new LinearLayout(this);
@@ -644,20 +822,21 @@ public class MainActivity extends Activity {
         LinearLayout hero = new LinearLayout(this);
         hero.setOrientation(LinearLayout.HORIZONTAL);
         hero.setGravity(Gravity.CENTER_VERTICAL);
-        GradientDrawable hg = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
-                new int[]{cAccent, 0xFF8F7BFF});
-        hg.setCornerRadius(dp(18));
+        GradientDrawable hg = gradient(mix(cAccent, cBg, 0.18f),
+                mix(cAccent2, cBg, 0.22f), 22);
         hero.setBackground(hg);
+        hero.setElevation(dp(2));
         hero.setPadding(dp(16), dp(16), dp(16), dp(16));
         page.addView(hero);
 
         TextView heroIcon = new TextView(this);
         heroIcon.setText("⚙");
         heroIcon.setTextColor(Color.WHITE);
-        heroIcon.setTextSize(20);
+        heroIcon.setTextSize(19);
         heroIcon.setGravity(Gravity.CENTER);
-        heroIcon.setBackground(shape(0x33FFFFFF, 12));
-        hero.addView(heroIcon, new LinearLayout.LayoutParams(dp(40), dp(40)));
+        heroIcon.setIncludeFontPadding(false);
+        heroIcon.setBackground(shape(0x33FFFFFF, 13));
+        hero.addView(heroIcon, new LinearLayout.LayoutParams(dp(42), dp(42)));
 
         LinearLayout heroText = new LinearLayout(this);
         heroText.setOrientation(LinearLayout.VERTICAL);
@@ -675,7 +854,7 @@ public class MainActivity extends Activity {
         heroText.addView(heroTitle);
 
         TextView heroSub = new TextView(this);
-        heroSub.setText("自定义你的 AudioLink 体验");
+        heroSub.setText("外观 · 连接 · 权限");
         heroSub.setTextColor(0xCCFFFFFF);
         heroSub.setTextSize(10.5f);
         heroSub.setIncludeFontPadding(false);
@@ -683,18 +862,18 @@ public class MainActivity extends Activity {
         heroText.addView(heroSub);
 
         // 外观
-        LinearLayout look = card(page, 16);
+        LinearLayout look = card(page, 20);
         look.addView(label("外观"));
-        tvThemeVal = row(look, "◐", "主题", "跟随系统 / 浅色 / 深色", themeLabel(), cAccent,
+        tvThemeVal = row(look, "◐", "主题", "系统 / 浅 / 深", themeLabel(), cAccent,
                 true, v -> chooseTheme());
         addDivider(look);
-        tvDev = row(look, "✎", "设备名", "电脑端显示的名字", deviceName, cDim,
+        tvDev = row(look, "✎", "设备名", "电脑端显示", deviceName, cDim,
                 true, v -> renameDevice());
 
         // 连接
-        LinearLayout conn = card(page, 16);
+        LinearLayout conn = card(page, 20);
         conn.addView(label("连接"));
-        LinearLayout autoRow = settingRow(conn, "⟳", "自动重连", "断开后自动重新搜索并连接电脑");
+        LinearLayout autoRow = settingRow(conn, "⟳", "自动重连", "断线后自动重连");
         swAutoReconnect = new Switch(this);
         swAutoReconnect.setChecked(autoReconnect);
         swAutoReconnect.setPadding(0, 0, 0, 0);
@@ -704,28 +883,28 @@ public class MainActivity extends Activity {
             getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean("autoreconnect", checked).apply();
         });
         addDivider(conn);
-        row(conn, "⏻", "后台保活", "前往系统电池优化，设为不限制", "", cDim,
+        row(conn, "B", "后台保活", "电池优化", "", cDim,
                 true, v -> openSystem("android.settings.IGNORE_BATTERY_OPTIMIZATION_SETTINGS"));
         addDivider(conn);
-        row(conn, "⌁", "连接方式", "当前：" + MODE_NAMES[mode], "", cDim,
+        row(conn, "⇄", "链路", MODE_NAMES[mode], "", cDim,
                 true, v -> switchTab(0));
 
         // 权限与授权
-        LinearLayout perms = card(page, 16);
+        LinearLayout perms = card(page, 20);
         perms.addView(label("权限与授权"));
-        row(perms, "!", "权限助手", "通知 / 录音 / 悬浮窗 / 电池优化一键检查", "", cAccent,
+        row(perms, "!", "权限助手", "一键检查", "", cAccent,
                 true, v -> showPermissionDialog());
         addDivider(perms);
-        row(perms, "⌘", "开发者选项 / USB 调试", "USB 连接需要开启 USB 调试", "", cDim,
+        row(perms, "D", "USB 调试", "USB 连接需开启", "", cDim,
                 true, v -> openSystem(android.provider.Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS));
         addDivider(perms);
-        row(perms, "◉", "屏幕投音授权", "点「让电脑听手机」时由系统弹窗授权", "", cDim,
-                true, v -> toast("点「让电脑听手机」并允许投音，手机正在播放的声音就会从电脑扬声器出来"));
+        row(perms, "▶", "投音授权", "系统弹窗授权", "", cDim,
+                true, v -> toast("点「手机声音→电脑」开启并允许投音"));
 
         // 关于
-        LinearLayout about = card(page, 16);
+        LinearLayout about = card(page, 20);
         about.addView(label("关于"));
-        row(about, "i", "AudioLink", "电脑声音转发 · 双向音频与文件互传", "", cDim, false, null);
+        row(about, "i", "AudioLink", "声音互传", "", cDim, false, null);
         return page;
     }
 
@@ -776,13 +955,15 @@ public class MainActivity extends Activity {
         icon.setTextSize(14);
         icon.setGravity(Gravity.CENTER);
         icon.setIncludeFontPadding(false);
-        r.addView(icon, new LinearLayout.LayoutParams(dp(26),
-                ViewGroup.LayoutParams.WRAP_CONTENT));
+        icon.setBackground(shape(tint(cAccent, 0.12f), 10));
+        r.addView(icon, new LinearLayout.LayoutParams(dp(32), dp(32)));
 
         LinearLayout texts = new LinearLayout(this);
         texts.setOrientation(LinearLayout.VERTICAL);
-        r.addView(texts, new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        tlp.leftMargin = dp(11);
+        r.addView(texts, tlp);
 
         TextView t = new TextView(this);
         t.setText(title);
@@ -797,7 +978,7 @@ public class MainActivity extends Activity {
         s.setTextColor(cDim);
         s.setTextSize(10.5f);
         s.setIncludeFontPadding(false);
-        s.setPadding(0, dp(2), 0, 0);
+        s.setPadding(0, dp(3), 0, 0);
         texts.addView(s);
         return r;
     }
@@ -807,26 +988,41 @@ public class MainActivity extends Activity {
         v.setBackgroundColor(cLine);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(1));
+        lp.leftMargin = dp(43);
         lp.topMargin = dp(2);
         lp.bottomMargin = dp(2);
         parent.addView(v, lp);
     }
 
     private void addDeviceRow(final Net.Computer c, final String kind) {
+        final boolean here = host != null && host.equals(c.host) && port == c.port;
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setBackground(shapeStroke(cCard, cLine, 14));
-        row.setPadding(dp(12), dp(10), dp(8), dp(10));
+        row.setBackground(shapeStroke(here ? tint(cAccent, 0.06f) : cCard,
+                here ? tint(cAccent, 0.45f) : cLine, 16));
+        row.setPadding(dp(12), dp(10), dp(10), dp(10));
         LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         rlp.topMargin = dp(8);
         llDevices.addView(row, rlp);
 
+        TextView icon = new TextView(this);
+        icon.setText("PC");
+        icon.setTextColor(here ? cAccent : cDim);
+        icon.setTextSize(9.5f);
+        icon.setTypeface(medium());
+        icon.setGravity(Gravity.CENTER);
+        icon.setIncludeFontPadding(false);
+        icon.setBackground(shape(tint(here ? cAccent : cDim, 0.13f), 11));
+        row.addView(icon, new LinearLayout.LayoutParams(dp(38), dp(38)));
+
         LinearLayout texts = new LinearLayout(this);
         texts.setOrientation(LinearLayout.VERTICAL);
-        row.addView(texts, new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        tlp.leftMargin = dp(11);
+        row.addView(texts, tlp);
 
         final String n = c.label();
         TextView name = new TextView(this);
@@ -835,6 +1031,7 @@ public class MainActivity extends Activity {
         name.setTextSize(12.5f);
         name.setTypeface(medium());
         name.setIncludeFontPadding(false);
+        name.setSingleLine(true);
         texts.addView(name);
 
         TextView addr = new TextView(this);
@@ -845,12 +1042,11 @@ public class MainActivity extends Activity {
         addr.setPadding(0, dp(3), 0, 0);
         texts.addView(addr);
 
-        final boolean here = host != null && host.equals(c.host) && port == c.port;
         Button b = pill(here ? "已连接" : "连接", here ? cSoft : cAccent);
         b.setTextColor(here ? cDim : cOnAccent);
         b.setTextSize(11);
         LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, dp(30));
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(34));
         blp.leftMargin = dp(8);
         row.addView(b, blp);
         if (!here) {
@@ -863,13 +1059,25 @@ public class MainActivity extends Activity {
             return;
         }
         scanningDevices = true;
-        tvScanStat.setText("正在扫描附近电脑…");
+        tvScanStat.setText("扫描中…");
         new Thread(() -> {
             final List<Net.Computer> found = new ArrayList<>();
             try {
+                if (Net.ping("127.0.0.1", DEFAULT_PORT, 500)) {
+                    found.add(new Net.Computer("127.0.0.1", DEFAULT_PORT, "USB 电脑"));
+                }
                 for (Net.Computer c : Net.discover(1000, null)) {
                     if (Net.ping(c.host, c.port, 600)) {
-                        found.add(c);
+                        boolean dup = false;
+                        for (Net.Computer x : found) {
+                            if (x.host.equals(c.host) && x.port == c.port) {
+                                dup = true;
+                                break;
+                            }
+                        }
+                        if (!dup) {
+                            found.add(c);
+                        }
                     }
                 }
             } catch (Exception ignored) {
@@ -880,13 +1088,9 @@ public class MainActivity extends Activity {
                     return;
                 }
                 llDevices.removeAllViews();
-                if (found.isEmpty()) {
-                    tvScanStat.setText("没搜到电脑，确认电脑端已启动");
-                } else {
-                    tvScanStat.setText("可用电脑 · " + found.size() + " 台");
-                }
+                tvScanStat.setText(found.isEmpty() ? "未找到电脑" : "电脑 · " + found.size());
                 for (Net.Computer c : found) {
-                    addDeviceRow(c, "局域网");
+                    addDeviceRow(c, "127.0.0.1".equals(c.host) ? "USB" : "局域网");
                 }
             });
         }).start();
@@ -907,8 +1111,8 @@ public class MainActivity extends Activity {
                     continue;
                 }
                 boolean on = k == i;
-                tabs[k].setTextColor(on ? cAccent : cDim);
-                tabs[k].setBackground(on ? shape(tint(cAccent, 0.18f), 14) : null);
+                tabs[k].setTextColor(on ? cOnAccent : cDim);
+                tabs[k].setBackground(on ? accentGradient(14) : null);
             }
         }
         getSharedPreferences(PREFS, MODE_PRIVATE).edit().putInt("tab", i).apply();
@@ -940,15 +1144,15 @@ public class MainActivity extends Activity {
         boolean overlay = Build.VERSION.SDK_INT < 23 || android.provider.Settings.canDrawOverlays(this);
         boolean battery = isIgnoringBattery();
         final String[] items = {
-                (notif ? "✓ " : "○ ") + "通知权限（后台播放通知）",
-                (rec ? "✓ " : "○ ") + "录音权限（手机声音传给电脑）",
-                (overlay ? "✓ " : "○ ") + "悬浮窗权限（其他应用上层显示）",
-                (battery ? "✓ " : "○ ") + "电池优化（设为不限制）",
-                "› 开发者选项 / USB 调试",
-                "› 屏幕投音说明"
+                (notif ? "✓ " : "○ ") + "通知",
+                (rec ? "✓ " : "○ ") + "录音",
+                (overlay ? "✓ " : "○ ") + "悬浮窗",
+                (battery ? "✓ " : "○ ") + "电池优化",
+                "› USB 调试",
+                "› 投音说明"
         };
         new AlertDialog.Builder(this, dialogTheme())
-                .setTitle("权限助手")
+                .setTitle("权限检查")
                 .setItems(items, (d, which) -> {
                     switch (which) {
                         case 0:
@@ -982,7 +1186,7 @@ public class MainActivity extends Activity {
                             openSystem(android.provider.Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS);
                             break;
                         default:
-                            toast("点「让电脑听手机」并允许系统投音授权，手机声音就会从电脑扬声器出来");
+                            toast("点「手机声音→电脑」并允许投音");
                             break;
                     }
                 })
@@ -1011,10 +1215,11 @@ public class MainActivity extends Activity {
         LinearLayout c = new LinearLayout(this);
         c.setOrientation(LinearLayout.VERTICAL);
         c.setBackground(shapeStroke(cCard, cLine, radiusDp));
-        c.setPadding(dp(14), dp(12), dp(14), dp(12));
+        c.setPadding(dp(15), dp(13), dp(15), dp(13));
+        c.setElevation(dp(1));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.bottomMargin = dp(10);
+        lp.bottomMargin = dp(12);
         parent.addView(c, lp);
         return c;
     }
@@ -1025,9 +1230,9 @@ public class MainActivity extends Activity {
         tv.setTextColor(cDim);
         tv.setTextSize(10.5f);
         tv.setTypeface(medium());
-        tv.setLetterSpacing(0.06f);
+        tv.setLetterSpacing(0.05f);
         tv.setIncludeFontPadding(false);
-        tv.setPadding(0, dp(2), 0, dp(2));
+        tv.setPadding(0, dp(2), 0, dp(4));
         return tv;
     }
 
@@ -1037,15 +1242,15 @@ public class MainActivity extends Activity {
         b.setTextSize(11);
         b.setTypeface(medium());
         b.setTextColor(cOnAccent);
-        b.setBackground(shape(bg, 15));
-        b.setPadding(dp(12), 0, dp(12), 0);
+        b.setBackground(bg == cAccent ? accentGradient(16) : shape(bg, 16));
+        b.setPadding(dp(13), 0, dp(13), 0);
         b.setMinHeight(0);
         b.setMinimumHeight(0);
         b.setMinWidth(0);
         b.setMinimumWidth(0);
         b.setStateListAnimator(null);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, dp(30));
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(32));
         b.setLayoutParams(lp);
         return b;
     }
@@ -1071,12 +1276,13 @@ public class MainActivity extends Activity {
             it.setAction(UplinkService.ACTION_STOP);
             startService(it);
         }
+        manualDisconnect = true;
         host = null;
         routeLabel = "";
-        setConn("搜索中", cDim);
-        tvHero.setText("正在搜索电脑…");
-        tvSub.setText("自动发现，不用填地址");
-        autoConnect();
+        setConn("未连接", cWarn);
+        tvHero.setText("未连接");
+        tvSub.setText("点击下方电脑连接");
+        refreshDeviceList();
     }
 
     private void paintChips() {
@@ -1085,7 +1291,7 @@ public class MainActivity extends Activity {
                 continue;
             }
             boolean on = i == mode;
-            chips[i].setBackground(on ? shape(cAccent, 15) : shapeStroke(cCard, cLine, 15));
+            chips[i].setBackground(on ? accentGradient(14) : shapeStroke(cSoft, cLine, 14));
             chips[i].setTextColor(on ? cOnAccent : cDim);
         }
     }
@@ -1141,7 +1347,7 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         AlertDialog dlg = new AlertDialog.Builder(this, dialogTheme())
-                .setTitle("设备名（电脑端会显示这个名字）")
+                .setTitle("设备名")
                 .setView(wrap)
                 .setPositiveButton("保存", (d, w) -> {
                     String v = et.getText().toString().trim();
@@ -1259,6 +1465,7 @@ public class MainActivity extends Activity {
 
     /** 真正连接某台电脑：记住地址、更新界面、必要时切换正在播放的服务。 */
     private void connectTo(String h, int p, String kind) {
+        manualDisconnect = false;
         String old = host;
         int oldPort = port;
         boolean changed = old == null || !h.equals(old) || p != oldPort;
@@ -1287,6 +1494,8 @@ public class MainActivity extends Activity {
             }
             refreshFiles();
         }
+        refreshStatus();
+        refreshDeviceList();
     }
 
     /** 「换电脑」：重新扫描并弹出电脑列表（只有一台也提示一下结果）。 */
@@ -1308,7 +1517,7 @@ public class MainActivity extends Activity {
             ui.post(() -> {
                 connecting = false;
                 if (cands.isEmpty()) {
-                    toast("没搜到电脑：确认电脑端已启动、手机和电脑在同一网络");
+                    toast("没找到：确认电脑端已启动、同网络");
                     if (host == null) {
                         setConn("未连接", cWarn);
                         tvHero.setText("没找到电脑");
@@ -1353,7 +1562,7 @@ public class MainActivity extends Activity {
                     if (host == null) {
                         setConn("未连接", cWarn);
                         tvHero.setText("未选择电脑");
-                        tvSub.setText("点「换电脑 / 重新搜索」可再选");
+                        tvSub.setText("点击下方电脑连接");
                     }
                 })
                 .show();
@@ -1370,7 +1579,7 @@ public class MainActivity extends Activity {
         }
         final EditText et = new EditText(this);
         et.setText(cur);
-        et.setHint("192.168.31.10:8765");
+        et.setHint("IP:8765");
         et.setHintTextColor(cDim);
         et.setTextColor(cText);
         et.setSingleLine(true);
@@ -1384,7 +1593,7 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         new AlertDialog.Builder(this, dialogTheme())
-                .setTitle("手动填写电脑地址（IP:端口）")
+                .setTitle("电脑地址")
                 .setView(wrap)
                 .setPositiveButton("连接", (d, w) -> {
                     String s = et.getText().toString().trim();
@@ -1400,7 +1609,7 @@ public class MainActivity extends Activity {
                     }
                     final String fh = h;
                     final int fp = p;
-                    toast("正在连接 " + fh + ":" + fp + " …");
+                    toast("正在连接 " + fh + ":" + fp);
                     new Thread(() -> {
                         if (Net.ping(fh, fp, 1200)) {
                             ui.post(() -> connectTo(fh, fp, "手动"));
@@ -1418,34 +1627,34 @@ public class MainActivity extends Activity {
         setConn("未连接", cWarn);
         if (m == MODE_BT) {
             if (!Net.hasIface("pan")) {
-                tvHero.setText("蓝牙还没连通");
-                tvSub.setText("打开「蓝牙网络共享」后会自动连上");
-                tvHint.setText("需要系统开关，App 无权代开");
-                btnFix.setText("去开启");
+                tvHero.setText("蓝牙未连通");
+                tvSub.setText("开启「蓝牙网络共享」");
+                tvHint.setText("系统开关");
+                btnFix.setText("开启");
                 btnFix.setVisibility(View.VISIBLE);
                 return;
             }
-            tvHero.setText("没找到电脑");
-            tvSub.setText("蓝牙通道已就绪，正在重试…");
+            tvHero.setText("未找到电脑");
+            tvSub.setText("蓝牙通道就绪，重试中…");
             tvHint.setText("确认电脑端已启动");
         } else if (m == MODE_USB) {
             tvHero.setText("USB 未就绪");
-            tvSub.setText("需要开启 USB 调试，且电脑端已启动");
-            tvHint.setText("插上数据线后会自动重连");
+            tvSub.setText("需开启 USB 调试");
+            tvHint.setText("插线后重试");
         } else if (m == MODE_WIFI) {
             if (!Net.hasIface("wlan")) {
-                tvHero.setText("平板没连 WiFi");
-                tvSub.setText("连上同一个 WiFi 后会自动连上");
-                tvHint.setText("也可以切到「自动」试 USB");
+                tvHero.setText("未连接 WiFi");
+                tvSub.setText("连接同一 WiFi");
+                tvHint.setText("可切到「自动」");
             } else {
-                tvHero.setText("没找到电脑");
-                tvSub.setText("同一 WiFi 下仍在搜索…");
+                tvHero.setText("未找到电脑");
+                tvSub.setText("搜索中…");
                 tvHint.setText("确认电脑端已启动");
             }
         } else {
-            tvHero.setText("正在搜索电脑…");
-            tvSub.setText("USB / WiFi / 蓝牙都会试");
-            tvHint.setText("电脑端启动后会自动连上");
+            tvHero.setText("未找到电脑");
+            tvSub.setText("搜索中…");
+            tvHint.setText("确认电脑端已启动");
         }
         btnFix.setVisibility(m == MODE_BT && !Net.hasIface("pan") ? View.VISIBLE : View.GONE);
     }
@@ -1470,7 +1679,6 @@ public class MainActivity extends Activity {
     private void checkAlive() {
         final String h = host;
         if (h == null) {
-            autoConnect();
             return;
         }
         final int p = port;
@@ -1491,14 +1699,40 @@ public class MainActivity extends Activity {
                         }
                         setConn("已断开", cWarn);
                         tvHero.setText("连接已断开");
-                        tvSub.setText(autoReconnect ? "正在重新搜索电脑…" : "已停止自动重连，可手动重试");
-                        if (autoReconnect) {
+                        tvSub.setText(autoReconnect ? "正在重连…" : "点击下方电脑重新连接");
+                        if (autoReconnect && !manualDisconnect) {
                             autoConnect();
                         }
                     }
                 });
             }
         }).start();
+    }
+
+    /** 断开当前电脑：停止双向音频并清空选中，本次不自动重连。 */
+    private void disconnectAll() {
+        manualDisconnect = true;
+        host = null;
+        port = DEFAULT_PORT;
+        pcName = "";
+        routeLabel = "";
+        if (AudioLinkService.active) {
+            Intent it = new Intent(this, AudioLinkService.class);
+            it.setAction(AudioLinkService.ACTION_STOP);
+            startService(it);
+        }
+        if (UplinkService.active) {
+            Intent it = new Intent(this, UplinkService.class);
+            it.setAction(UplinkService.ACTION_STOP);
+            startService(it);
+        }
+        setConn("未连接", cWarn);
+        tvHero.setText("未连接");
+        tvSub.setText("点击下方电脑连接");
+        tvHint.setText("");
+        btnFix.setVisibility(View.GONE);
+        refreshStatus();
+        refreshDeviceList();
     }
 
     // ------------------------------------------------------------------ 音频
@@ -1514,8 +1748,7 @@ public class MainActivity extends Activity {
 
     private void startAudio() {
         if (host == null) {
-            toast("还没连上电脑");
-            autoConnect();
+            toast("先连接电脑");
             return;
         }
         Intent it = new Intent(this, AudioLinkService.class);
@@ -1538,12 +1771,11 @@ public class MainActivity extends Activity {
             return;
         }
         if (host == null) {
-            toast("还没连上电脑");
-            autoConnect();
+            toast("先连接电脑");
             return;
         }
         if (Build.VERSION.SDK_INT < 29) {
-            toast("双向音频需要 Android 10 及以上");
+            toast("需 Android 10+");
             return;
         }
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
@@ -1592,15 +1824,16 @@ public class MainActivity extends Activity {
 
     private void refreshUplink() {
         boolean on = UplinkService.active;
-        btnUplink.setText(on ? "停止发送手机声音" : "让电脑听手机");
+        btnUplink.setText(on ? "停止" : "开启");
         btnUplink.setTextColor(on ? cDanger : cText);
-        btnUplink.setBackground(shapeStroke(on ? tint(cDanger, 0.25f) : cBg, on ? cDanger : cLine, 14));
+        btnUplink.setBackground(shapeStroke(on ? tint(cDanger, 0.12f) : cSoft,
+                on ? tint(cDanger, 0.55f) : cLine, 14));
         if (on) {
             tvUp.setText(UplinkService.status + " · 帧 " + UplinkService.frames
                     + " · " + (UplinkService.bytes / 1024) + " KB"
                     + " · 电平 " + UplinkService.level + "%");
         } else if ("已停止".equals(UplinkService.status) || "未开始".equals(UplinkService.status)) {
-            tvUp.setText("手机在放的声音，可以从电脑扬声器出来");
+            tvUp.setText("手机声音从电脑播放");
         } else {
             tvUp.setText(UplinkService.status);
         }
@@ -1609,21 +1842,24 @@ public class MainActivity extends Activity {
     private void refreshStatus() {
         boolean active = AudioLinkService.active;
         refreshUplink();
-        btnMain.setText(active ? "停止收听" : "开始收听");
-        btnMain.setBackground(shape(active ? cDanger : cAccent, 23));
+        btnMain.setText(active ? "■ 停止" : "▶ 收听");
+        btnMain.setBackground(active ? shape(cDanger, 25) : accentGradient(25));
+        if (btnDisconnect != null) {
+            btnDisconnect.setVisibility(host != null ? View.VISIBLE : View.GONE);
+        }
 
         if (host == null) {
             if (!connecting) {
-                tvStats.setText("48 kHz · 立体声");
+                tvStats.setText("48 kHz · 10ms 低延迟");
             }
         } else if (active) {
-            tvStats.setText("48 kHz · 立体声 · 帧 " + AudioLinkService.frames
+            tvStats.setText("48 kHz · 帧 " + AudioLinkService.frames
                     + " · " + (AudioLinkService.bytes / 1024) + " KB"
                     + " · 电平 " + AudioLinkService.level + "%");
         } else if (!connecting) {
             String hs = tvHero.getText().toString();
             if (!hs.contains("断开") && !hs.contains("未") && !hs.contains("没") && !hs.startsWith("正在")) {
-                tvStats.setText("已就绪，点上面开始收听");
+                tvStats.setText("已就绪");
             }
         }
         levelBar.setProgress(active ? AudioLinkService.level : 0);
@@ -1641,12 +1877,11 @@ public class MainActivity extends Activity {
     private void sendText() {
         final String body = etText.getText().toString();
         if (body.trim().isEmpty()) {
-            toast("先输入或粘贴内容");
+            toast("先输入内容");
             return;
         }
         if (host == null) {
-            toast("还没连上电脑");
-            autoConnect();
+            toast("先连接电脑");
             return;
         }
         final String h = host;
@@ -1684,8 +1919,7 @@ public class MainActivity extends Activity {
         if (requestCode == REQ_PROJ) {
             if (resultCode == RESULT_OK && data != null) {
                 if (host == null) {
-                    toast("还没连上电脑");
-                    autoConnect();
+                    toast("先连接电脑");
                     return;
                 }
                 startUplink(resultCode, data);
@@ -1701,8 +1935,7 @@ public class MainActivity extends Activity {
         String name = queryName(uri);
         long size = querySize(uri);
         if (host == null) {
-            tvUpload.setText("还没连上电脑");
-            autoConnect();
+            tvUpload.setText("未连接");
             return;
         }
         final String h = host;
@@ -1754,7 +1987,7 @@ public class MainActivity extends Activity {
         }
         llFiles.removeAllViews();
         if (host == null) {
-            tvFiles.setText("等待连接…");
+            tvFiles.setText("未连接");
             return;
         }
         tvFiles.setText("加载中…");
@@ -1765,7 +1998,7 @@ public class MainActivity extends Activity {
                 final List<Net.FileItem> list = Net.listFiles(h, p);
                 ui.post(() -> {
                     llFiles.removeAllViews();
-                    tvFiles.setText(list.isEmpty() ? "电脑「发给手机」目录是空的" : list.size() + " 个文件");
+                    tvFiles.setText(list.isEmpty() ? "空" : list.size() + " 个文件");
                     for (Net.FileItem f : list) {
                         llFiles.addView(fileRow(f));
                     }
@@ -1780,45 +2013,67 @@ public class MainActivity extends Activity {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(0, dp(8), 0, dp(8));
+        row.setBackground(shapeStroke(cSoft, cLine, 14));
+        row.setPadding(dp(11), dp(9), dp(9), dp(9));
+        LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rowLp.topMargin = dp(8);
+        row.setLayoutParams(rowLp);
+
+        TextView icon = new TextView(this);
+        icon.setText(isText(f.name) ? "T" : "▤");
+        icon.setTextColor(cAccent);
+        icon.setTextSize(12);
+        icon.setTypeface(medium());
+        icon.setGravity(Gravity.CENTER);
+        icon.setIncludeFontPadding(false);
+        icon.setBackground(shape(tint(cAccent, 0.12f), 10));
+        row.addView(icon, new LinearLayout.LayoutParams(dp(34), dp(34)));
 
         LinearLayout names = new LinearLayout(this);
         names.setOrientation(LinearLayout.VERTICAL);
-        row.addView(names, new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        LinearLayout.LayoutParams nlp = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        nlp.leftMargin = dp(10);
+        row.addView(names, nlp);
 
         TextView name = new TextView(this);
         name.setText(f.name);
         name.setTextColor(cText);
-        name.setTextSize(13);
+        name.setTextSize(12.5f);
+        name.setTypeface(medium());
         name.setSingleLine(true);
         names.addView(name);
 
         TextView size = new TextView(this);
         size.setText(sizeText(f.size));
         size.setTextColor(cDim);
-        size.setTextSize(11);
+        size.setTextSize(10.5f);
+        size.setPadding(0, dp(2), 0, 0);
         names.addView(size);
 
         if (isText(f.name) && f.size <= 256 * 1024) {
             Button view = pill("查看", cSoft);
             view.setTextColor(cText);
             view.setOnClickListener(v -> viewText(f.name));
-            row.addView(view);
+            LinearLayout.LayoutParams vlp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(32));
+            vlp.leftMargin = dp(6);
+            row.addView(view, vlp);
         }
 
-        Button dl = pill("下载", cAccent);
+        Button dl = pill("↓", cAccent);
+        dl.setContentDescription("下载");
         dl.setOnClickListener(v -> download(f.name));
-        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, dp(34));
-        dlp.leftMargin = dp(8);
+        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(dp(36), dp(32));
+        dlp.leftMargin = dp(6);
         row.addView(dl, dlp);
         return row;
     }
 
     private void viewText(String fileName) {
         if (host == null) {
-            toast("还没连上电脑");
+            toast("先连接电脑");
             return;
         }
         final String h = host;
@@ -1839,7 +2094,7 @@ public class MainActivity extends Activity {
 
     private void download(String name) {
         if (host == null) {
-            toast("还没连上电脑");
+            toast("先连接电脑");
             return;
         }
         final String h = host;
