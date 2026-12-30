@@ -1378,19 +1378,32 @@ def setup_adb_reverse(port: int) -> str:
     """让手机通过 USB 直接访问 127.0.0.1:port，无需 Wi-Fi。"""
     adb = find_adb()
     if not adb:
-                return "未找到 adb"
+        return "未找到 adb"
     try:
         dev = subprocess.run([adb, "devices"], capture_output=True, text=True, timeout=10)
-        devices = [ln for ln in dev.stdout.splitlines()[1:] if ln.strip().endswith("device")]
-        if not devices:
+        serials = []
+        for ln in dev.stdout.splitlines()[1:]:
+            parts = ln.split()
+            if len(parts) >= 2 and parts[1] == "device":
+                serials.append(parts[0])
+        if not serials:
             return "USB 未授权"
-        r = subprocess.run(
-            [adb, "reverse", f"tcp:{port}", f"tcp:{port}"],
-            capture_output=True, text=True, timeout=10,
-        )
-        if r.returncode == 0:
-            return f"USB 通道 · {len(devices)} 台"
-        return f"adb reverse 失败: {(r.stderr or r.stdout).strip()[:100]}"
+        ok = 0
+        errs: list[str] = []
+        for serial in serials:
+            r = subprocess.run(
+                [adb, "-s", serial, "reverse", f"tcp:{port}", f"tcp:{port}"],
+                capture_output=True, text=True, timeout=10,
+            )
+            if r.returncode == 0:
+                ok += 1
+            else:
+                errs.append((r.stderr or r.stdout).strip()[:80])
+        if ok == len(serials):
+            return f"USB 通道 · {ok} 台"
+        if ok:
+            return f"USB 通道 · {ok}/{len(serials)} 台"
+        return f"adb reverse 失败: {errs[0] if errs else '未知'}"
     except Exception as exc:
         return f"adb 调用失败: {exc}"
 
@@ -1567,9 +1580,17 @@ class Tui:
         sys.stdout.flush()
         try:
             last_draw = 0.0
+            last_adb = 0.0
             while not self.quit.is_set():
                 await self._handle_key(self.keys.read())
                 now = time.time()
+                if now - last_adb > 5:
+                    st = await asyncio.to_thread(setup_adb_reverse, self.app.get("port", 8765))
+                    if st != self.app.get("adb", {}).get("status", ""):
+                        self.app["adb"]["status"] = st
+                        log(f"USB: {st}")
+                    self.app["lan_ips"] = lan_ips()
+                    last_adb = now
                 if now - last_draw > 0.35:
                     self._draw()
                     last_draw = now
@@ -1615,6 +1636,12 @@ class Tui:
             elif vol.set_mute(not cur):
                 self.app["automute"]["done"] = True   # 手动改过之后不再自动覆盖
                 log("电脑已静音（声音仍转发到手机）" if not cur else "电脑已取消静音")
+        elif ch in ("s", "S"):
+            _prune_devices(self.app)
+            st = await asyncio.to_thread(setup_adb_reverse, self.app.get("port", 8765))
+            self.app["adb"]["status"] = st
+            self.app["lan_ips"] = lan_ips()
+            log(f"已刷新设备 · {st}")
         elif ch in ("f", "F"):
             pump: AudioPump = self.app["pump"]
             pump.set_frame_ms(20 if pump.frame_ms <= 15 else 10)
@@ -1641,6 +1668,7 @@ class Tui:
 
     def _frame(self, width: int, height: int) -> list[str]:
         app = self.app
+        _prune_devices(app)
         di = _dv(app)
         pump: AudioPump = app["pump"]
         sink: AudioSink = app["sink"]
@@ -1739,7 +1767,7 @@ class Tui:
         if self.prompt is not None:
             side.append(f"  电脑名（回车保存 / Esc 取消）: {C_BOLD}{''.join(self.prompt)}{C_RESET}▏")
         else:
-            side.append(f"  {C_ACC}[1-9]{C_RESET}设备 {C_ACC}[f]{C_RESET}模式 {C_ACC}[m]{C_RESET}静音 "
+            side.append(f"  {C_ACC}[1-9]{C_RESET}设备 {C_ACC}[s]{C_RESET}刷新 {C_ACC}[f]{C_RESET}模式 {C_ACC}[m]{C_RESET}静音 "
                         f"{C_ACC}[r]{C_RESET}改名 {C_ACC}[o]{C_RESET}网页 {C_ACC}[q]{C_RESET}退出")
 
         add(f"  {C_BOLD}动态{C_RESET}")
