@@ -35,8 +35,10 @@ import android.widget.Toast;
 
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import org.json.JSONObject;
@@ -77,12 +79,34 @@ public class MainActivity extends Activity {
     private String themeMode = "auto";
     private boolean autoReconnect = true;
     private boolean manualDisconnect = false;
+    private long lastModeSetAt = 0;
+    private long lastDelaySetAt = 0;
+
+    /** 聊天页一轮连接内自己发出的消息/文件。 */
+    private static class ChatItem {
+        final boolean file;
+        final String text;
+        final String name;
+        final long ts;
+        int state; // 0=发送中，1=已发送，2=失败
+
+        ChatItem(boolean file, String text, String name) {
+            this.file = file;
+            this.text = text;
+            this.name = name;
+            this.ts = System.currentTimeMillis();
+        }
+    }
+
+    private final List<ChatItem> chatMine = new ArrayList<>();
+    private List<Net.FileItem> chatIncoming = new ArrayList<>();
+    private boolean chatLoading = false;
 
     private boolean night;
     private int cBg, cCard, cText, cDim, cAccent, cLine, cSoft, cOk, cWarn, cDanger, cOnAccent;
 
-    private TextView tvChip, tvHero, tvSub, tvStats, tvUp, tvHint, tvSendStat, tvUpload, tvFiles, tvDev;
-    private TextView tvThemeVal, tvDelayVal, tvScanStat, fabPerm;
+    private TextView tvChip, tvHero, tvSub, tvStats, tvUp, tvHint, tvFiles, tvDev;
+    private TextView tvThemeVal, tvDelayVal, tvAudioModeVal, tvAudioModeSetVal, tvAudioDelayVal, tvScanStat, fabPerm;
     private Button btnMain, btnFix, btnSend, btnUplink, btnScan;
     private Switch swAutoReconnect;
     private ProgressBar levelBar;
@@ -153,6 +177,9 @@ public class MainActivity extends Activity {
         }
         if (tab == 3 && tvThemeVal != null) {
             tvThemeVal.setText(themeLabel());
+        }
+        if (tab == 3) {
+            updateModeLabels();
         }
     }
 
@@ -344,8 +371,8 @@ public class MainActivity extends Activity {
         tblp.gravity = Gravity.CENTER_HORIZONTAL;
         column.addView(tabBar, tblp);
 
-        String[] tabGlyphs = {"⇄", "✎", "▤", "⚙"};
-        String[] tabNames = {"连接", "发送", "文件", "设置"};
+        String[] tabGlyphs = {"⇄", "♪", "✉", "⚙"};
+        String[] tabNames = {"连接", "音频", "消息", "设置"};
         tabs = new TextView[4];
         for (int i = 0; i < 4; i++) {
             final int idx = i;
@@ -391,8 +418,8 @@ public class MainActivity extends Activity {
 
         pages = new View[4];
         pages[0] = buildConnectPage();
-        pages[1] = buildSendPage();
-        pages[2] = buildFilesPage();
+        pages[1] = buildAudioPage();
+        pages[2] = buildChatPage();
         pages[3] = buildSettingsPage();
         for (View p : pages) {
             contentHost.addView(p);
@@ -450,14 +477,30 @@ public class MainActivity extends Activity {
 
             buildHeroBlock(left);
             buildConnBlock(left);
-            buildDevicesBlock(left);
-            buildAudioBlock(right);
+            buildDevicesBlock(right);
         } else {
             buildHeroBlock(page);
-            buildAudioBlock(page);
             buildConnBlock(page);
             buildDevicesBlock(page);
         }
+        return page;
+    }
+
+    // ------------------------------------------------------------------ 音频页
+    private View buildAudioPage() {
+        LinearLayout page = new LinearLayout(this);
+        page.setOrientation(LinearLayout.VERTICAL);
+        pageTitle(page, "音频", "播放与接收");
+
+        buildAudioBlock(page);
+
+        LinearLayout modeCard = card(page, 20);
+        modeCard.addView(label("设置"));
+        tvAudioModeVal = row(modeCard, "♪", "音频模式", "5 / 10 / 20ms · 手机和电脑同步", audioModeLabel(), cAccent,
+                true, v -> chooseAudioMode());
+        addDivider(modeCard);
+        tvAudioDelayVal = row(modeCard, "≈", "时延显示", "默认只显示总时延", delayModeLabel(), cAccent,
+                true, v -> chooseDelayView());
         return page;
     }
 
@@ -570,7 +613,7 @@ public class MainActivity extends Activity {
         audioCard.addView(levelBar, lbp);
 
         tvStats = new TextView(this);
-        tvStats.setText("48 kHz · 10ms 低延迟");
+        tvStats.setText("48 kHz · " + audioModeLabel());
         tvStats.setTextColor(cDim);
         tvStats.setTextSize(10.5f);
         tvStats.setIncludeFontPadding(false);
@@ -713,129 +756,82 @@ public class MainActivity extends Activity {
         page.addView(s);
     }
 
-    // ------------------------------------------------------------------ 发送页
-    private View buildSendPage() {
+    // ------------------------------------------------------------------ 消息页（文字 + 文件，聊天对话框样式）
+    private View buildChatPage() {
         LinearLayout page = new LinearLayout(this);
         page.setOrientation(LinearLayout.VERTICAL);
-        pageTitle(page, "发送", "文字与文件");
-        LinearLayout send = card(page, 20);
+        pageTitle(page, "消息", "文字与文件");
 
-        etText = new EditText(this);
-        etText.setHint("输入文字…");
-        etText.setHintTextColor(cDim);
-        etText.setTextColor(cText);
-        etText.setTextSize(12.5f);
-        etText.setGravity(Gravity.TOP | Gravity.START);
-        etText.setMinLines(4);
-        etText.setMaxLines(8);
-        etText.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
-        etText.setBackground(shapeStroke(cSoft, cLine, 14));
-        etText.setPadding(dp(12), dp(11), dp(12), dp(11));
-        LinearLayout.LayoutParams etp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        etp.topMargin = dp(8);
-        send.addView(etText, etp);
-
-        LinearLayout sendRow = new LinearLayout(this);
-        sendRow.setOrientation(LinearLayout.HORIZONTAL);
-        sendRow.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout.LayoutParams srp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        srp.topMargin = dp(10);
-        send.addView(sendRow, srp);
-
-        tvSendStat = new TextView(this);
-        tvSendStat.setTextColor(cDim);
-        tvSendStat.setTextSize(10.5f);
-        sendRow.addView(tvSendStat, new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-        btnSend = pill("发送", cAccent);
-        btnSend.setTextSize(12);
-        btnSend.setOnClickListener(v -> sendText());
-        LinearLayout.LayoutParams sblp = new LinearLayout.LayoutParams(dp(88), dp(36));
-        sendRow.addView(btnSend, sblp);
-
-        LinearLayout fileCard = card(page, 20);
-
-        LinearLayout fileRow = new LinearLayout(this);
-        fileRow.setOrientation(LinearLayout.HORIZONTAL);
-        fileRow.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout.LayoutParams frp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        frp.topMargin = dp(9);
-        fileCard.addView(fileRow, frp);
-
-        TextView upIcon = new TextView(this);
-        upIcon.setText("↑");
-        upIcon.setTextColor(cAccent);
-        upIcon.setTextSize(16);
-        upIcon.setTypeface(medium());
-        upIcon.setGravity(Gravity.CENTER);
-        upIcon.setIncludeFontPadding(false);
-        upIcon.setBackground(shape(tint(cAccent, 0.12f), 12));
-        fileRow.addView(upIcon, new LinearLayout.LayoutParams(dp(38), dp(38)));
-
-        tvUpload = new TextView(this);
-        tvUpload.setText("传到电脑「手机上传」");
-        tvUpload.setTextColor(cDim);
-        tvUpload.setTextSize(11);
-        tvUpload.setLineSpacing(0, 1.1f);
-        tvUpload.setIncludeFontPadding(false);
-        LinearLayout.LayoutParams tulp = new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        tulp.leftMargin = dp(10);
-        fileRow.addView(tvUpload, tulp);
-
-        Button pick = pill("选择", cSoft);
-        pick.setTextColor(cText);
-        pick.setTextSize(12);
-        pick.setOnClickListener(v -> pickFile());
-        LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, dp(36));
-        plp.leftMargin = dp(8);
-        fileRow.addView(pick, plp);
-
-        TextView tip = new TextView(this);
-        tip.setText("WiFi / USB / 蓝牙 · 可锁屏后台");
-        tip.setTextColor(cDim);
-        tip.setTextSize(10.5f);
-        tip.setLineSpacing(0, 1.15f);
-        tip.setPadding(dp(4), dp(4), dp(4), 0);
-        page.addView(tip);
-        return page;
-    }
-
-    // ------------------------------------------------------------------ 文件页
-    private View buildFilesPage() {
-        LinearLayout page = new LinearLayout(this);
-        page.setOrientation(LinearLayout.VERTICAL);
-        pageTitle(page, "文件", "「发给手机」");
-
-        LinearLayout listCard = card(page, 20);
-        LinearLayout listHead = new LinearLayout(this);
-        listHead.setOrientation(LinearLayout.HORIZONTAL);
-        listHead.setGravity(Gravity.CENTER_VERTICAL);
-        listCard.addView(listHead);
-        listHead.addView(new View(this), new LinearLayout.LayoutParams(0, dp(1), 1f));
-
-        Button refresh = pill("↻", cSoft);
-        refresh.setContentDescription("刷新");
-        refresh.setTextColor(cText);
-        refresh.setTextSize(13);
-        refresh.setOnClickListener(v -> refreshFiles());
-        listHead.addView(refresh);
+        LinearLayout chatCard = card(page, 20);
+        LinearLayout head = new LinearLayout(this);
+        head.setOrientation(LinearLayout.HORIZONTAL);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        chatCard.addView(head);
 
         tvFiles = new TextView(this);
         tvFiles.setTextColor(cDim);
         tvFiles.setTextSize(10.5f);
-        tvFiles.setPadding(0, dp(8), 0, dp(2));
+        tvFiles.setIncludeFontPadding(false);
         tvFiles.setText("未连接");
-        listCard.addView(tvFiles);
+        head.addView(tvFiles, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        Button refresh = pill("↻", cSoft);
+        refresh.setContentDescription("刷新电脑发来的文件");
+        refresh.setTextColor(cText);
+        refresh.setTextSize(13);
+        refresh.setOnClickListener(v -> refreshFiles());
+        head.addView(refresh, new LinearLayout.LayoutParams(dp(36), dp(30)));
 
         llFiles = new LinearLayout(this);
         llFiles.setOrientation(LinearLayout.VERTICAL);
-        listCard.addView(llFiles);
+        llFiles.setPadding(0, dp(6), 0, dp(2));
+        chatCard.addView(llFiles);
+        renderChat();
+
+        LinearLayout composer = card(page, 20);
+        LinearLayout inputRow = new LinearLayout(this);
+        inputRow.setOrientation(LinearLayout.HORIZONTAL);
+        inputRow.setGravity(Gravity.BOTTOM | Gravity.CENTER_VERTICAL);
+        composer.addView(inputRow);
+
+        Button attach = pill("+", cSoft);
+        attach.setContentDescription("发送文件");
+        attach.setTextColor(cAccent);
+        attach.setTextSize(18);
+        attach.setOnClickListener(v -> pickFile());
+        LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(dp(40), dp(40));
+        inputRow.addView(attach, alp);
+
+        etText = new EditText(this);
+        etText.setHint("发消息或文件…");
+        etText.setHintTextColor(cDim);
+        etText.setTextColor(cText);
+        etText.setTextSize(12.5f);
+        etText.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
+        etText.setMinLines(1);
+        etText.setMaxLines(4);
+        etText.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
+        etText.setBackground(shapeStroke(cSoft, cLine, 16));
+        etText.setPadding(dp(12), dp(9), dp(12), dp(9));
+        LinearLayout.LayoutParams etp = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        etp.leftMargin = dp(8);
+        etp.rightMargin = dp(8);
+        inputRow.addView(etText, etp);
+
+        btnSend = pill("发送", cAccent);
+        btnSend.setTextSize(12);
+        btnSend.setOnClickListener(v -> sendText());
+        LinearLayout.LayoutParams sblp = new LinearLayout.LayoutParams(dp(64), dp(40));
+        inputRow.addView(btnSend, sblp);
+
+        TextView tip = new TextView(this);
+        tip.setText("消息和文件会出现在一轮对话里，电脑发来的文件会实时同步");
+        tip.setTextColor(cDim);
+        tip.setTextSize(10.5f);
+        tip.setPadding(dp(4), dp(2), dp(4), 0);
+        page.addView(tip);
         return page;
     }
 
@@ -880,7 +876,7 @@ public class MainActivity extends Activity {
         heroText.addView(heroTitle);
 
         TextView heroSub = new TextView(this);
-        heroSub.setText("外观 · 延迟 · 连接 · 权限");
+        heroSub.setText("外观 · 音频 · 连接 · 权限");
         heroSub.setTextColor(0xCCFFFFFF);
         heroSub.setTextSize(10.5f);
         heroSub.setIncludeFontPadding(false);
@@ -911,6 +907,9 @@ public class MainActivity extends Activity {
             autoReconnect = checked;
             getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean("autoreconnect", checked).apply();
         });
+        addDivider(conn);
+        tvAudioModeSetVal = row(conn, "♪", "音频模式", "5 / 10 / 20ms · 双端同步", audioModeLabel(), cAccent,
+                true, v -> chooseAudioMode());
         addDivider(conn);
         row(conn, "B", "后台保活", "电池优化", "", cDim,
                 true, v -> openSystem("android.settings.IGNORE_BATTERY_OPTIMIZATION_SETTINGS"));
@@ -950,19 +949,181 @@ public class MainActivity extends Activity {
         return "总时延";
     }
 
+    private String delayModeValue() {
+        if (delayMode == DLY_DEVICE) return "device";
+        if (delayMode == DLY_FULL) return "full";
+        return "total";
+    }
+
+    private int delayModeFromValue(String v) {
+        if ("device".equals(v)) return DLY_DEVICE;
+        if ("full".equals(v)) return DLY_FULL;
+        return DLY_TOTAL;
+    }
+
+    private String audioModeLabel() {
+        String m = AudioLinkService.serverAudioMode;
+        if ("ultra".equals(m)) return "极低 5ms";
+        if ("standard".equals(m)) return "标准 20ms";
+        return "低延迟 10ms";
+    }
+
+    private void updateModeLabels() {
+        if (tvDelayVal != null) tvDelayVal.setText(delayModeLabel());
+        if (tvAudioDelayVal != null) tvAudioDelayVal.setText(delayModeLabel());
+        if (tvAudioModeVal != null) tvAudioModeVal.setText(audioModeLabel());
+        if (tvAudioModeSetVal != null) tvAudioModeSetVal.setText(audioModeLabel());
+    }
+
+    /** 电脑端改动了音频模式或延迟显示模式时，同步到手机端设置与界面。 */
+    private void applyRemoteModes(String am, String dv) {
+        boolean changed = false;
+        long now = System.currentTimeMillis();
+        if (am != null && !am.isEmpty() && now - lastModeSetAt > 1500
+                && !am.equals(AudioLinkService.serverAudioMode)) {
+            AudioLinkService.serverAudioMode = am;
+            changed = true;
+        }
+        if (dv != null && !dv.isEmpty() && now - lastDelaySetAt > 1500) {
+            AudioLinkService.serverDelayView = dv;
+            int dm = delayModeFromValue(dv);
+            if (dm != delayMode) {
+                delayMode = dm;
+                getSharedPreferences(PREFS, MODE_PRIVATE).edit().putInt("delay_view", delayMode).apply();
+                changed = true;
+            }
+        }
+        if (changed) {
+            updateModeLabels();
+            refreshStatus();
+        }
+    }
+
+    private interface JsonCallback {
+        void done(JSONObject resp, Exception err);
+    }
+
+    private void postJson(final String path, final JSONObject body, final JsonCallback cb) {
+        final String h = host;
+        if (h == null) {
+            cb.done(null, new Exception("未连接"));
+            return;
+        }
+        final int p = port;
+        new Thread(() -> {
+            HttpURLConnection c = null;
+            Exception err = null;
+            JSONObject resp = null;
+            try {
+                URL url = new URL("http://" + h + ":" + p + path);
+                c = (HttpURLConnection) url.openConnection();
+                c.setRequestMethod("POST");
+                c.setDoOutput(true);
+                c.setConnectTimeout(4000);
+                c.setReadTimeout(6000);
+                c.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+                byte[] bytes = body.toString().getBytes(StandardCharsets.UTF_8);
+                c.setFixedLengthStreamingMode(bytes.length);
+                try (OutputStream os = c.getOutputStream()) {
+                    os.write(bytes);
+                }
+                int code = c.getResponseCode();
+                InputStream in = code >= 400 ? c.getErrorStream() : c.getInputStream();
+                String s = "";
+                if (in != null) {
+                    ByteArrayOutputStream bo = new ByteArrayOutputStream();
+                    byte[] buf = new byte[2048];
+                    int n;
+                    while ((n = in.read(buf)) > 0) {
+                        bo.write(buf, 0, n);
+                    }
+                    in.close();
+                    s = bo.toString("UTF-8");
+                }
+                if (code != 200) {
+                    throw new Exception(s.isEmpty() ? ("HTTP " + code) : s);
+                }
+                resp = s.isEmpty() ? new JSONObject() : new JSONObject(s);
+            } catch (Exception e) {
+                err = e;
+            } finally {
+                if (c != null) {
+                    c.disconnect();
+                }
+            }
+            final JSONObject fr = resp;
+            final Exception fe = err;
+            ui.post(() -> cb.done(fr, fe));
+        }).start();
+    }
+
     private void chooseDelayView() {
         final String[] names = {"总时延（只显示全链路合计）", "本机时延（仅当前设备）", "完整分项（各部分 + 合计）"};
         new AlertDialog.Builder(this, dialogTheme())
                 .setTitle("时延显示")
                 .setSingleChoiceItems(names, delayMode, (d, which) -> {
-                    delayMode = which;
-                    getSharedPreferences(PREFS, MODE_PRIVATE).edit().putInt("delay_view", delayMode).apply();
-                    if (tvDelayVal != null) tvDelayVal.setText(delayModeLabel());
                     d.dismiss();
+                    delayMode = which;
+                    lastDelaySetAt = System.currentTimeMillis();
+                    getSharedPreferences(PREFS, MODE_PRIVATE).edit().putInt("delay_view", delayMode).apply();
+                    AudioLinkService.serverDelayView = delayModeValue();
+                    updateModeLabels();
                     refreshStatus();
+                    if (host != null) {
+                        try {
+                            postJson("/api/latency_view", new JSONObject().put("view", delayModeValue()),
+                                    (resp, err) -> {
+                                        if (err == null && resp != null) {
+                                            AudioLinkService.serverDelayView = resp.optString("latency_view", delayModeValue());
+                                        }
+                                    });
+                        } catch (Exception ignored) {
+                        }
+                    }
                 })
                 .setNegativeButton("取消", null)
                 .show();
+    }
+
+    private void chooseAudioMode() {
+        if (host == null) {
+            toast("先连接电脑");
+            return;
+        }
+        final String[] values = {"ultra", "low", "standard"};
+        final String[] names = {"极低 5ms（延迟最低）", "低延迟 10ms（默认）", "标准 20ms（更稳）"};
+        int cur = 1;
+        String m = AudioLinkService.serverAudioMode;
+        if ("ultra".equals(m)) cur = 0;
+        else if ("standard".equals(m)) cur = 2;
+        new AlertDialog.Builder(this, dialogTheme())
+                .setTitle("音频模式")
+                .setSingleChoiceItems(names, cur, (d, which) -> {
+                    d.dismiss();
+                    applyAudioMode(values[which]);
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void applyAudioMode(final String mode) {
+        lastModeSetAt = System.currentTimeMillis();
+        AudioLinkService.serverAudioMode = mode;
+        updateModeLabels();
+        try {
+            postJson("/api/mode", new JSONObject().put("mode", mode), (resp, err) -> {
+                if (err == null && resp != null) {
+                    AudioLinkService.serverAudioMode = resp.optString("audio_mode", mode);
+                    updateModeLabels();
+                    refreshStatus();
+                    toast("音频模式：" + audioModeLabel());
+                } else {
+                    toast("切换失败" + (err != null ? "：" + err.getMessage() : ""));
+                }
+            });
+        } catch (Exception e) {
+            toast("切换失败：" + e.getMessage());
+        }
     }
 
     private TextView row(LinearLayout parent, String glyph, String title, String sub,
@@ -1388,7 +1549,10 @@ public class MainActivity extends Activity {
                 final String pc = r.optString("pc", "");
                 final boolean sel = r.optBoolean("selected", true);
                 final String target = r.optString("target", "");
+                final String am = r.optString("audio_mode", "");
+                final String dv = r.optString("latency_view", "");
                 ui.post(() -> {
+                    applyRemoteModes(am, dv);
                     pcName = pc;
                     if (host != null) {
                         tvSub.setText((pc.isEmpty() ? "" : pc + " · ") + host + ":" + port);
@@ -1568,6 +1732,10 @@ public class MainActivity extends Activity {
         }
         sendHello();
         if (changed) {
+            chatMine.clear();
+            chatIncoming.clear();
+            chatLoading = false;
+            renderChat();
             if (AudioLinkService.active) {
                 startAudio();
             }
@@ -1921,6 +2089,7 @@ public class MainActivity extends Activity {
     }
 
     private void refreshStatus() {
+        updateModeLabels();
         boolean active = AudioLinkService.active;
         refreshUplink();
         btnMain.setText(active ? "停止接收" : "接收");
@@ -1928,7 +2097,7 @@ public class MainActivity extends Activity {
 
         if (host == null) {
             if (!connecting) {
-                tvStats.setText("48 kHz · 10ms 低延迟");
+                tvStats.setText("48 kHz · " + audioModeLabel());
             }
         } else if (active) {
             tvStats.setText(delayStatsText());
@@ -1972,40 +2141,201 @@ public class MainActivity extends Activity {
         return "48 kHz · 时延 ~" + own + "ms · " + level;
     }
 
-    // ------------------------------------------------------------------ 文本
+    // ------------------------------------------------------------------ 消息（文字 + 文件）
     private void sendText() {
+        if (host == null) {
+            toast("先连接电脑");
+            return;
+        }
         final String body = etText.getText().toString();
         if (body.trim().isEmpty()) {
             toast("先输入内容");
             return;
         }
-        if (host == null) {
-            toast("先连接电脑");
-            return;
-        }
         final String h = host;
         final int p = port;
+        final ChatItem item = new ChatItem(false, body, null);
+        chatMine.add(item);
+        etText.setText("");
         btnSend.setEnabled(false);
-        tvSendStat.setText("发送中…");
+        renderChat();
         new Thread(() -> {
             try {
-                final String name = Net.sendText(h, p, body, "inbox");
+                Net.sendText(h, p, body, "inbox");
                 ui.post(() -> {
+                    item.state = 1;
                     btnSend.setEnabled(true);
-                    tvSendStat.setText("已发送 " + name);
-                    etText.setText("");
+                    renderChat();
                 });
             } catch (Exception e) {
                 ui.post(() -> {
+                    item.state = 2;
                     btnSend.setEnabled(true);
-                    tvSendStat.setText("失败: " + e.getMessage());
+                    renderChat();
+                    toast("发送失败: " + e.getMessage());
                 });
             }
         }).start();
     }
 
+    private String clockText(long ts) {
+        if (ts <= 0) return "";
+        if (ts < 100000000000L) ts *= 1000;
+        return new java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault())
+                .format(new java.util.Date(ts));
+    }
+
+    private void renderChat() {
+        if (llFiles == null) {
+            return;
+        }
+        llFiles.removeAllViews();
+        boolean empty = chatIncoming.isEmpty() && chatMine.isEmpty();
+        if (tvFiles != null) {
+            if (host == null) {
+                tvFiles.setText(empty ? "未连接" : "本机 " + chatMine.size() + " 条");
+            } else if (empty) {
+                tvFiles.setText("本轮还没有消息");
+            } else {
+                tvFiles.setText("本轮对话 · 电脑 " + chatIncoming.size() + " 条 · 本机 " + chatMine.size() + " 条");
+            }
+        }
+        if (empty) {
+            TextView hint = new TextView(this);
+            hint.setText(host == null ? "连接电脑后，可以在这里发消息或文件" : "还没有消息\n在下方输入文字，或点 + 发文件");
+            hint.setTextColor(cDim);
+            hint.setTextSize(11.5f);
+            hint.setGravity(Gravity.CENTER);
+            hint.setPadding(0, dp(70), 0, dp(70));
+            hint.setLineSpacing(0, 1.3f);
+            llFiles.addView(hint, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            return;
+        }
+        for (Net.FileItem f : chatIncoming) {
+            llFiles.addView(incomingBubble(f));
+        }
+        for (ChatItem it : chatMine) {
+            llFiles.addView(outgoingBubble(it));
+        }
+    }
+
+    private View incomingBubble(final Net.FileItem f) {
+        LinearLayout outer = new LinearLayout(this);
+        outer.setOrientation(LinearLayout.HORIZONTAL);
+        outer.setGravity(Gravity.START);
+        LinearLayout.LayoutParams olp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        olp.topMargin = dp(8);
+        outer.setLayoutParams(olp);
+
+        LinearLayout bubble = new LinearLayout(this);
+        bubble.setOrientation(LinearLayout.HORIZONTAL);
+        bubble.setGravity(Gravity.CENTER_VERTICAL);
+        bubble.setBackground(shapeStroke(cSoft, cLine, 16));
+        bubble.setPadding(dp(10), dp(8), dp(8), dp(8));
+
+        TextView icon = new TextView(this);
+        icon.setText(isText(f.name) ? "T" : "▤");
+        icon.setTextColor(cAccent);
+        icon.setTextSize(12);
+        icon.setTypeface(medium());
+        icon.setGravity(Gravity.CENTER);
+        icon.setIncludeFontPadding(false);
+        icon.setBackground(shape(tint(cAccent, 0.12f), 10));
+        bubble.addView(icon, new LinearLayout.LayoutParams(dp(32), dp(32)));
+
+        LinearLayout names = new LinearLayout(this);
+        names.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams nlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        nlp.leftMargin = dp(9);
+        bubble.addView(names, nlp);
+
+        TextView name = new TextView(this);
+        name.setText(f.name);
+        name.setTextColor(cText);
+        name.setTextSize(12);
+        name.setTypeface(medium());
+        name.setSingleLine(true);
+        name.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        name.setMaxWidth(dp(190));
+        names.addView(name);
+
+        TextView sub = new TextView(this);
+        String t = clockText(f.mtime);
+        sub.setText("电脑 · " + sizeText(f.size) + (t.isEmpty() ? "" : " · " + t));
+        sub.setTextColor(cDim);
+        sub.setTextSize(9.5f);
+        sub.setPadding(0, dp(2), 0, 0);
+        names.addView(sub);
+
+        if (isText(f.name) && f.size <= 256 * 1024) {
+            Button view = pill("查看", cSoft);
+            view.setTextColor(cText);
+            view.setTextSize(10.5f);
+            view.setOnClickListener(v -> viewText(f.name));
+            LinearLayout.LayoutParams vlp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(30));
+            vlp.leftMargin = dp(6);
+            bubble.addView(view, vlp);
+        }
+
+        Button dl = pill("↓", cAccent);
+        dl.setContentDescription("下载");
+        dl.setTextSize(12);
+        dl.setOnClickListener(v -> download(f.name));
+        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(dp(34), dp(30));
+        dlp.leftMargin = dp(5);
+        bubble.addView(dl, dlp);
+
+        outer.addView(bubble, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        return outer;
+    }
+
+    private View outgoingBubble(final ChatItem it) {
+        LinearLayout outer = new LinearLayout(this);
+        outer.setOrientation(LinearLayout.HORIZONTAL);
+        outer.setGravity(Gravity.END);
+        LinearLayout.LayoutParams olp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        olp.topMargin = dp(8);
+        outer.setLayoutParams(olp);
+
+        LinearLayout bubble = new LinearLayout(this);
+        bubble.setOrientation(LinearLayout.VERTICAL);
+        bubble.setBackground(accentGradient(16));
+        bubble.setPadding(dp(12), dp(8), dp(12), dp(8));
+
+        int maxW = Math.min(dp(320), (int) (getResources().getDisplayMetrics().widthPixels * 0.72f));
+        TextView title = new TextView(this);
+        title.setText(it.file ? "↑ " + it.name : it.text);
+        title.setTextColor(0xFFFFFFFF);
+        title.setTextSize(12.5f);
+        title.setLineSpacing(0, 1.15f);
+        title.setMaxWidth(maxW);
+        bubble.addView(title);
+
+        TextView sub = new TextView(this);
+        String state = it.state == 0 ? "发送中…" : (it.state == 1 ? "已发送" : "发送失败");
+        sub.setText("我 · " + clockText(it.ts) + " · " + state);
+        sub.setTextColor(0xCCFFFFFF);
+        sub.setTextSize(9.5f);
+        sub.setPadding(0, dp(3), 0, 0);
+        bubble.addView(sub);
+
+        outer.addView(bubble, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        return outer;
+    }
+
     // ------------------------------------------------------------------ 文件
     private void pickFile() {
+        if (host == null) {
+            toast("先连接电脑");
+            return;
+        }
         Intent it = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         it.addCategory(Intent.CATEGORY_OPENABLE);
         it.setType("*/*");
@@ -2034,21 +2364,28 @@ public class MainActivity extends Activity {
         String name = queryName(uri);
         long size = querySize(uri);
         if (host == null) {
-            tvUpload.setText("未连接");
+            toast("先连接电脑");
             return;
         }
         final String h = host;
         final int p = port;
-        tvUpload.setText("上传中 " + name);
+        final ChatItem item = new ChatItem(true, null, name);
+        chatMine.add(item);
+        renderChat();
         new Thread(() -> {
             try (InputStream in = getContentResolver().openInputStream(uri)) {
                 Net.upload(h, p, name, in, size);
                 ui.post(() -> {
-                    tvUpload.setText("已上传 " + name);
-                    toast("上传成功");
+                    item.state = 1;
+                    renderChat();
+                    toast("已发送 " + name);
                 });
             } catch (Exception e) {
-                ui.post(() -> tvUpload.setText("上传失败: " + e.getMessage()));
+                ui.post(() -> {
+                    item.state = 2;
+                    renderChat();
+                    toast("上传失败: " + e.getMessage());
+                });
             }
         }).start();
     }
@@ -2084,90 +2421,38 @@ public class MainActivity extends Activity {
         if (llFiles == null) {
             return;
         }
-        llFiles.removeAllViews();
         if (host == null) {
-            tvFiles.setText("未连接");
+            chatIncoming = new ArrayList<>();
+            renderChat();
             return;
         }
-        tvFiles.setText("加载中…");
+        if (chatLoading) {
+            return;
+        }
+        chatLoading = true;
+        if (tvFiles != null) {
+            tvFiles.setText("正在同步电脑消息…");
+        }
         final String h = host;
         final int p = port;
         new Thread(() -> {
             try {
                 final List<Net.FileItem> list = Net.listFiles(h, p);
                 ui.post(() -> {
-                    llFiles.removeAllViews();
-                    tvFiles.setText(list.isEmpty() ? "空" : list.size() + " 个文件");
-                    for (Net.FileItem f : list) {
-                        llFiles.addView(fileRow(f));
-                    }
+                    chatLoading = false;
+                    chatIncoming = list;
+                    renderChat();
                 });
             } catch (Exception e) {
-                ui.post(() -> tvFiles.setText("读取失败: " + e.getMessage()));
+                ui.post(() -> {
+                    chatLoading = false;
+                    renderChat();
+                    if (tvFiles != null) {
+                        tvFiles.setText("同步失败: " + e.getMessage());
+                    }
+                });
             }
         }).start();
-    }
-
-    private View fileRow(final Net.FileItem f) {
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setBackground(shapeStroke(cSoft, cLine, 14));
-        row.setPadding(dp(11), dp(9), dp(9), dp(9));
-        LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        rowLp.topMargin = dp(8);
-        row.setLayoutParams(rowLp);
-
-        TextView icon = new TextView(this);
-        icon.setText(isText(f.name) ? "T" : "▤");
-        icon.setTextColor(cAccent);
-        icon.setTextSize(12);
-        icon.setTypeface(medium());
-        icon.setGravity(Gravity.CENTER);
-        icon.setIncludeFontPadding(false);
-        icon.setBackground(shape(tint(cAccent, 0.12f), 10));
-        row.addView(icon, new LinearLayout.LayoutParams(dp(34), dp(34)));
-
-        LinearLayout names = new LinearLayout(this);
-        names.setOrientation(LinearLayout.VERTICAL);
-        LinearLayout.LayoutParams nlp = new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        nlp.leftMargin = dp(10);
-        row.addView(names, nlp);
-
-        TextView name = new TextView(this);
-        name.setText(f.name);
-        name.setTextColor(cText);
-        name.setTextSize(12.5f);
-        name.setTypeface(medium());
-        name.setSingleLine(true);
-        names.addView(name);
-
-        TextView size = new TextView(this);
-        size.setText(sizeText(f.size));
-        size.setTextColor(cDim);
-        size.setTextSize(10.5f);
-        size.setPadding(0, dp(2), 0, 0);
-        names.addView(size);
-
-        if (isText(f.name) && f.size <= 256 * 1024) {
-            Button view = pill("查看", cSoft);
-            view.setTextColor(cText);
-            view.setOnClickListener(v -> viewText(f.name));
-            LinearLayout.LayoutParams vlp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(32));
-            vlp.leftMargin = dp(6);
-            row.addView(view, vlp);
-        }
-
-        Button dl = pill("↓", cAccent);
-        dl.setContentDescription("下载");
-        dl.setOnClickListener(v -> download(f.name));
-        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(dp(36), dp(32));
-        dlp.leftMargin = dp(6);
-        row.addView(dl, dlp);
-        return row;
     }
 
     private void viewText(String fileName) {
