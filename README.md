@@ -6,6 +6,7 @@
 
 - 手机点「接收」，听电脑声音
 - 手机点「发送」，把手机声音放到电脑
+- 手机按住说话，作为电脑麦克风输入（需先在电脑安装 VB-Audio Virtual Cable，首次连接在电脑端确认配对）
 - 自动发现电脑，支持局域网和 USB 连接（USB 调试或 USB 网络共享）
 - 手机和电脑之间互传文字、文件
 
@@ -14,6 +15,7 @@
 1. 在电脑运行 `python audiolink.py`
 2. 手机安装 [Releases](https://github.com/xf94666/AudioLink/releases) 里的 APK
 3. 打开 App，选择电脑并连接，再点「接收」或「发送」
+4. 语音输入：电脑装好 VB-Audio Virtual Cable，豆包输入设备选 `CABLE Output`、快捷键设为 `Ctrl+Q`；手机「音频」页按住「按住说话」即可
 
 当前只支持电脑和手机之间连接，暂不支持手机连手机。
 
