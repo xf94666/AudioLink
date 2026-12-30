@@ -1102,7 +1102,7 @@ async function startAudio() {
     statTimer = setInterval(() => {
       if (ctx) $('#ainfo').textContent =
         '缓冲 ' + Math.max(0, Math.round((playHead - ctx.currentTime) * 1000)) + 'ms' +
-        '　速率 ' + Math.round(recvBytes / 1024) + 'KB/s';
+        '　时延约 70–100ms　速率 ' + Math.round(recvBytes / 1024) + 'KB/s';
       recvBytes = 0;
     }, 1000);
   } catch (e) {
@@ -1739,13 +1739,14 @@ class Tui:
             a_line = f"{C_DIM}○ 未开始（设备收听时启动）{C_RESET}"
         add(f"  {C_BOLD}电脑 → 手机{C_RESET}   {a_line}")
         mode_name = "低延迟 10ms" if pump.frame_ms <= 15 else "标准 20ms"
-        add(f"  {C_DIM}模式 {mode_name} · 48kHz 立体声 · 缓冲 {pump.queue.maxsize} 帧{C_RESET}")
+        latency_txt = "约 30–50ms" if pump.frame_ms <= 15 else "约 40–60ms"
+        add(f"  {C_DIM}模式 {mode_name} · 48kHz 立体声 · 缓冲 {pump.queue.maxsize} 帧 · 时延 {latency_txt}{C_RESET}")
 
         if sink.error:
             u_line = f"{C_ERR}● 异常{C_RESET}  {C_DIM}{sink.error}{C_RESET}"
         elif sink.active:
             u_line = (f"{C_OK}● 正在播放{C_RESET}  {C_DIM}帧 {sink.frames} · {_fmt_size(sink.bytes)} · "
-                      f"电平 {sink.level}% · {sink.device or '默认扬声器'}{C_RESET}")
+                      f"电平 {sink.level}% · {sink.device or '默认扬声器'} · 时延约 30–50ms{C_RESET}")
         else:
             u_line = f"{C_DIM}○ 未开始（手机端开启）{C_RESET}"
         add(f"  {C_BOLD}手机 → 电脑{C_RESET}   {u_line}")

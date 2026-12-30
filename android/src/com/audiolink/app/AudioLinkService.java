@@ -37,6 +37,8 @@ public class AudioLinkService extends Service {
     public static volatile long frames = 0;
     public static volatile long bytes = 0;
     public static volatile int level = 0;
+    public static volatile int bufferMs = 0;
+    public static volatile int latencyMs = 0;
 
     private WsClient ws;
     private AudioTrack track;
@@ -92,6 +94,8 @@ public class AudioLinkService extends Service {
         frames = 0;
         bytes = 0;
         level = 0;
+        bufferMs = 0;
+        latencyMs = 0;
         worker = new Thread(this::streamLoop, "audiolink-stream");
         worker.start();
     }
@@ -122,8 +126,9 @@ public class AudioLinkService extends Service {
                             t.write(pcm, 0, pcm.length);
                             frames++;
                             bytes += pcm.length;
-                            if ((frames & 31) == 0) {
+                            if ((frames & 15) == 0) {
                                 updateLevel(pcm);
+                                updateLatency(t);
                             }
                         } catch (Exception e) {
                             stopped = true;
@@ -191,6 +196,8 @@ public class AudioLinkService extends Service {
     }
 
     private void releaseTrack() {
+        bufferMs = 0;
+        latencyMs = 0;
         AudioTrack t = track;
         track = null;
         if (t != null) {
@@ -202,6 +209,18 @@ public class AudioLinkService extends Service {
                 t.release();
             } catch (Exception ignored) {
             }
+        }
+    }
+
+    private void updateLatency(AudioTrack t) {
+        try {
+            long written = bytes / 4; // 48k 立体声 16bit = 4 字节/帧
+            long played = t.getPlaybackHeadPosition() & 0xffffffffL;
+            long queued = Math.max(0, written - played);
+            bufferMs = (int) Math.min(500, queued * 1000 / SAMPLE_RATE);
+            // 播放缓冲 + 电脑采集/队列/传输固定开销约 20ms
+            latencyMs = bufferMs + 20;
+        } catch (Exception ignored) {
         }
     }
 

@@ -519,7 +519,7 @@ public class MainActivity extends Activity {
         page.addView(levelBar, lbp);
 
         tvStats = new TextView(this);
-        tvStats.setText("48 kHz · 10ms 低延迟");
+        tvStats.setText("48 kHz · 10ms 低延迟 · 时延约 30–50ms");
         tvStats.setTextColor(cDim);
         tvStats.setTextSize(10.5f);
         tvStats.setIncludeFontPadding(false);
@@ -1815,7 +1815,7 @@ public class MainActivity extends Activity {
         if (on) {
             tvUp.setText("发送：" + UplinkService.status + " · 帧 " + UplinkService.frames
                     + " · " + (UplinkService.bytes / 1024) + " KB"
-                    + " · 电平 " + UplinkService.level + "%");
+                    + " · 电平 " + UplinkService.level + "% · 时延约 30–50ms");
         } else if (hasMsg) {
             tvUp.setText("发送：" + UplinkService.status);
         }
@@ -1829,12 +1829,11 @@ public class MainActivity extends Activity {
 
         if (host == null) {
             if (!connecting) {
-                tvStats.setText("48 kHz · 10ms 低延迟");
+                tvStats.setText("48 kHz · 10ms 低延迟 · 时延约 30–50ms");
             }
         } else if (active) {
-            tvStats.setText("48 kHz · 帧 " + AudioLinkService.frames
-                    + " · " + (AudioLinkService.bytes / 1024) + " KB"
-                    + " · 电平 " + AudioLinkService.level + "%");
+            tvStats.setText("48 kHz · 时延 ~" + AudioLinkService.latencyMs + "ms · 缓冲 "
+                    + AudioLinkService.bufferMs + "ms · 电平 " + AudioLinkService.level + "%");
         } else if (!connecting) {
             String hs = tvHero.getText().toString();
             if (!hs.contains("断开") && !hs.contains("未") && !hs.contains("没") && !hs.startsWith("正在")) {
