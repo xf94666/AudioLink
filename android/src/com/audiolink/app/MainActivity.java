@@ -469,9 +469,16 @@ public class MainActivity extends Activity {
         tvChip.setBackground(shape(tint(cWarn, 0.14f), 12));
         hero.addView(tvChip);
 
-        // 播放主按钮
+        // 接收 / 发送 两个音频按钮
+        LinearLayout audioRow = new LinearLayout(this);
+        audioRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams arlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        arlp.topMargin = dp(12);
+        page.addView(audioRow, arlp);
+
         btnMain = new Button(this);
-        btnMain.setText("▶ 收听");
+        btnMain.setText("接收");
         btnMain.setTextSize(14.5f);
         btnMain.setTextColor(cOnAccent);
         btnMain.setTypeface(medium());
@@ -479,11 +486,23 @@ public class MainActivity extends Activity {
         btnMain.setBackground(accentGradient(25));
         btnMain.setStateListAnimator(null);
         btnMain.setElevation(dp(2));
-        LinearLayout.LayoutParams bp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(50));
-        bp.topMargin = dp(12);
-        page.addView(btnMain, bp);
         btnMain.setOnClickListener(v -> toggleAudio());
+        LinearLayout.LayoutParams bp = new LinearLayout.LayoutParams(0, dp(50), 1f);
+        audioRow.addView(btnMain, bp);
+
+        btnUplink = new Button(this);
+        btnUplink.setText("发送");
+        btnUplink.setTextSize(14.5f);
+        btnUplink.setTextColor(cOnAccent);
+        btnUplink.setTypeface(medium());
+        btnUplink.setLetterSpacing(0.03f);
+        btnUplink.setBackground(accentGradient(25));
+        btnUplink.setStateListAnimator(null);
+        btnUplink.setElevation(dp(2));
+        btnUplink.setOnClickListener(v -> toggleUplink());
+        LinearLayout.LayoutParams uplp = new LinearLayout.LayoutParams(0, dp(50), 1f);
+        uplp.leftMargin = dp(8);
+        audioRow.addView(btnUplink, uplp);
 
         levelBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         levelBar.setMax(100);
@@ -503,54 +522,14 @@ public class MainActivity extends Activity {
         tvStats.setPadding(dp(2), dp(6), 0, dp(2));
         page.addView(tvStats);
 
-        // 反向音频卡片
-        LinearLayout upCard = card(page, 20);
-        LinearLayout upHead = new LinearLayout(this);
-        upHead.setOrientation(LinearLayout.HORIZONTAL);
-        upHead.setGravity(Gravity.CENTER_VERTICAL);
-        upCard.addView(upHead);
-
-        TextView upIcon = new TextView(this);
-        upIcon.setText("⇄");
-        upIcon.setTextColor(cAccent);
-        upIcon.setTextSize(14);
-        upIcon.setGravity(Gravity.CENTER);
-        upIcon.setIncludeFontPadding(false);
-        upIcon.setBackground(shape(tint(cAccent, 0.12f), 10));
-        upHead.addView(upIcon, new LinearLayout.LayoutParams(dp(30), dp(30)));
-
-        TextView upTitle = new TextView(this);
-        upTitle.setText("手机声音 → 电脑");
-        upTitle.setTextColor(cText);
-        upTitle.setTextSize(12.5f);
-        upTitle.setTypeface(medium());
-        upTitle.setIncludeFontPadding(false);
-        LinearLayout.LayoutParams utlp = new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        utlp.leftMargin = dp(10);
-        upHead.addView(upTitle, utlp);
-
-        btnUplink = new Button(this);
-        btnUplink.setText("开启");
-        btnUplink.setTextSize(12.5f);
-        btnUplink.setTypeface(medium());
-        btnUplink.setTextColor(cText);
-        btnUplink.setBackground(shapeStroke(cSoft, cLine, 14));
-        btnUplink.setStateListAnimator(null);
-        LinearLayout.LayoutParams up = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(42));
-        up.topMargin = dp(10);
-        upCard.addView(btnUplink, up);
-        btnUplink.setOnClickListener(v -> toggleUplink());
-
         tvUp = new TextView(this);
-        tvUp.setText("手机声音从电脑播放");
+        tvUp.setText("");
         tvUp.setTextColor(cDim);
         tvUp.setTextSize(10.5f);
         tvUp.setIncludeFontPadding(false);
-        tvUp.setLineSpacing(0, 1.15f);
-        tvUp.setPadding(0, dp(7), 0, 0);
-        upCard.addView(tvUp);
+        tvUp.setVisibility(View.GONE);
+        tvUp.setPadding(dp(2), 0, 0, dp(2));
+        page.addView(tvUp);
 
         // 连接方式卡片
         LinearLayout connCard = card(page, 20);
@@ -888,7 +867,7 @@ public class MainActivity extends Activity {
                 true, v -> openSystem(android.provider.Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS));
         addDivider(perms);
         row(perms, "▶", "投音授权", "系统弹窗授权", "", cDim,
-                true, v -> toast("点「手机声音→电脑」开启并允许投音"));
+                true, v -> toast("点「发送」开启并允许投音"));
 
         // 关于
         LinearLayout about = card(page, 20);
@@ -1818,25 +1797,27 @@ public class MainActivity extends Activity {
 
     private void refreshUplink() {
         boolean on = UplinkService.active;
-        btnUplink.setText(on ? "停止" : "开启");
-        btnUplink.setTextColor(on ? cDanger : cText);
-        btnUplink.setBackground(shapeStroke(on ? tint(cDanger, 0.12f) : cSoft,
-                on ? tint(cDanger, 0.55f) : cLine, 14));
+        btnUplink.setText(on ? "停止发送" : "发送");
+        btnUplink.setTextColor(cOnAccent);
+        btnUplink.setBackground(on ? shape(cDanger, 25) : accentGradient(25));
+        boolean hasMsg = on || (UplinkService.status != null
+                && !UplinkService.status.isEmpty()
+                && !"未开始".equals(UplinkService.status)
+                && !"已停止".equals(UplinkService.status));
+        tvUp.setVisibility(hasMsg ? View.VISIBLE : View.GONE);
         if (on) {
-            tvUp.setText(UplinkService.status + " · 帧 " + UplinkService.frames
+            tvUp.setText("发送：" + UplinkService.status + " · 帧 " + UplinkService.frames
                     + " · " + (UplinkService.bytes / 1024) + " KB"
                     + " · 电平 " + UplinkService.level + "%");
-        } else if ("已停止".equals(UplinkService.status) || "未开始".equals(UplinkService.status)) {
-            tvUp.setText("手机声音从电脑播放");
-        } else {
-            tvUp.setText(UplinkService.status);
+        } else if (hasMsg) {
+            tvUp.setText("发送：" + UplinkService.status);
         }
     }
 
     private void refreshStatus() {
         boolean active = AudioLinkService.active;
         refreshUplink();
-        btnMain.setText(active ? "■ 停止" : "▶ 收听");
+        btnMain.setText(active ? "停止接收" : "接收");
         btnMain.setBackground(active ? shape(cDanger, 25) : accentGradient(25));
 
         if (host == null) {
