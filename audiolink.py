@@ -1678,7 +1678,9 @@ class Tui:
         devices = sorted(di["devices"].values(), key=lambda d: -d["seq"])
         self._dev_ids = [d["id"] for d in devices]
         port = app.get("port", 8765)
-        ips = app.get("lan_ips") or []
+        target = di["devices"].get(selected, {}).get("name") or "手机"
+        mode_name = "低延迟 10ms" if pump.frame_ms <= 15 else "标准 20ms"
+        latency_txt = "以手机端为准"
         lines: list[str] = []
 
         def add(x: str = "") -> None:
@@ -1689,81 +1691,61 @@ class Tui:
             f" {C_DIM}· 运行 {_fmt_dur(now - app.get('start_ts', now))} · 端口 {port}{C_RESET}")
         add(f"{C_DIM}  {'─' * w}{C_RESET}")
 
-        # 地址
-        if ips:
-            add(f"  手机访问  {C_ACC}{C_BOLD}http://{ips[0]}:{port}{C_RESET}"
-                f" {C_DIM}App 自动发现 / 浏览器打开{C_RESET}")
-            if len(ips) > 1:
-                add(f"  {C_DIM}其他  {' · '.join(f'http://{ip}:{port}' for ip in ips[1:])}{C_RESET}")
-        else:
-            add(f"  {C_WARN}未检测到局域网：请用 USB{C_RESET}")
-        add(f"  本机页面  {C_DIM}http://127.0.0.1:{port}{C_RESET}"
-            f"   {C_DIM}USB: {app.get('adb', {}).get('status', '')}{C_RESET}")
+        # 电脑输出 / USB 一行
         vol = app.get("vol")
         muted = vol.get_mute() if vol else None
         if muted is True:
-            add(f"  电脑输出  {C_WARN}● 静音{C_RESET} {C_DIM}仍转发手机 · 退出不恢复{C_RESET}")
+            out_txt = f"{C_WARN}● 静音{C_RESET}"
         elif muted is False:
-            add(f"  电脑输出  {C_OK}○ 正常{C_RESET} {C_DIM}连上自动静音 · [m] 切换{C_RESET}")
+            out_txt = f"{C_OK}○ 正常{C_RESET}"
         else:
-            add(f"  电脑输出  {C_DIM}○ 状态未知{C_RESET}")
+            out_txt = f"{C_DIM}○ 未知{C_RESET}"
+        adb_txt = app.get("adb", {}).get("status", "") or "未连接"
+        add(f"  {C_DIM}输出{C_RESET} {out_txt}   {C_DIM}链路 {adb_txt}{C_RESET}")
         add()
 
         # 设备
-        add(f"  {C_BOLD}设备{C_RESET} {C_DIM}数字键切换 · 仅选中项收音频{C_RESET}")
+        add(f"  {C_BOLD}设备{C_RESET}  {C_DIM}{len(devices)} 台 · 数字键切换{C_RESET}")
         if not devices:
-            add(f"  {C_DIM}  等待设备…（App 或浏览器连接）{C_RESET}")
-        for i, d in enumerate(devices[:6]):
+            add(f"    {C_DIM}等待设备…{C_RESET}")
+        for i, d in enumerate(devices[:5]):
             on = d["id"] == selected
             mark = f"{C_OK}●{C_RESET}" if on else f"{C_DIM}○{C_RESET}"
             age = int(max(0, now - d["ts"]))
             tag = f" {C_ACC}{C_BOLD}[当前]{C_RESET}" if on else ""
             add(f"   {mark} {C_BOLD}{i + 1}{C_RESET}  {d['name'][:16]:<16} "
                 f"{C_DIM}{d['link']:<4} {d['ip']:<15} {age:>2}s 前{C_RESET}{tag}")
-        if len(devices) > 6:
-            add(f"  {C_DIM}  … 还有 {len(devices) - 6} 台{C_RESET}")
+        if len(devices) > 5:
+            add(f"    {C_DIM}… 还有 {len(devices) - 5} 台{C_RESET}")
         add()
 
-        # 音频
+        # 发送 / 接收 总览
         listeners = 0
         for remote in pump.remotes.values():
             if selected and not _is_local(remote) and remote != selected:
                 continue
             listeners += 1
+        add(f"  {C_BOLD}发送{C_RESET}  {C_DIM}电脑声音 → 手机{C_RESET}")
         if pump.error:
-            a_line = f"{C_ERR}● 异常{C_RESET}  {C_DIM}{pump.error}{C_RESET}"
+            add(f"    {C_ERR}● 异常{C_RESET}  {C_DIM}{pump.error}{C_RESET}")
         elif pump.active:
-            a_line = (f"{C_OK}● 正在转发{C_RESET}  {C_DIM}听众 {listeners} · "
-                      f"{pump.device or '默认扬声器'} · 累计 {_fmt_size(pump.bytes)}{C_RESET}")
+            fans = f" · {listeners} 台" if listeners else ""
+            add(f"    {C_OK}● 正在发送{C_RESET}  电脑声音 → {C_BOLD}{target}{C_RESET}"
+                f" {C_DIM}· 时延 {latency_txt}{fans}{C_RESET}")
         else:
-            a_line = f"{C_DIM}○ 未开始（设备收听时启动）{C_RESET}"
-        add(f"  {C_BOLD}电脑 → 手机{C_RESET}   {a_line}")
-        mode_name = "低延迟 10ms" if pump.frame_ms <= 15 else "标准 20ms"
-        latency_txt = "约 30–50ms" if pump.frame_ms <= 15 else "约 40–60ms"
-        add(f"  {C_DIM}模式 {mode_name} · 48kHz 立体声 · 缓冲 {pump.queue.maxsize} 帧 · 时延 {latency_txt}{C_RESET}")
+            add(f"    {C_DIM}○ 未发送（手机点「接收」后开始）{C_RESET}")
 
+        add(f"  {C_BOLD}接收{C_RESET}  {C_DIM}手机声音 → 电脑{C_RESET}")
         if sink.error:
-            u_line = f"{C_ERR}● 异常{C_RESET}  {C_DIM}{sink.error}{C_RESET}"
+            add(f"    {C_ERR}● 异常{C_RESET}  {C_DIM}{sink.error}{C_RESET}")
         elif sink.active:
-            u_line = (f"{C_OK}● 正在播放{C_RESET}  {C_DIM}帧 {sink.frames} · {_fmt_size(sink.bytes)} · "
-                      f"电平 {sink.level}% · {sink.device or '默认扬声器'} · 时延约 30–50ms{C_RESET}")
+            add(f"    {C_OK}● 正在接收{C_RESET}  手机声音 ← {C_BOLD}{target}{C_RESET}")
         else:
-            u_line = f"{C_DIM}○ 未开始（手机端开启）{C_RESET}"
-        add(f"  {C_BOLD}手机 → 电脑{C_RESET}   {u_line}")
+            add(f"    {C_DIM}○ 未接收（手机点「发送」后开始）{C_RESET}")
+        add(f"  {C_DIM}模式 {mode_name} · 48kHz 立体声 · 缓冲 {pump.queue.maxsize} 帧 · 时延 {latency_txt}{C_RESET}")
         add()
 
-        # 文件
-        def cnt(p: Path) -> int:
-            try:
-                return sum(1 for x in p.iterdir() if x.is_file() and not x.name.startswith("."))
-            except OSError:
-                return 0
-
-        add(f"  {C_BOLD}文件{C_RESET}  {C_DIM}手机上传 {cnt(app['inbox'])} 个 → {app['inbox']}{C_RESET}")
-        add(f"        {C_DIM}发给手机 {cnt(app['outbox'])} 个 → {app['outbox']}{C_RESET}")
-        add()
-
-        # 动态
+        # 动态（最多 4 行）
         side = [f"{C_DIM}  {'─' * w}{C_RESET}"]
         if self.prompt is not None:
             side.append(f"  电脑名（回车保存 / Esc 取消）: {C_BOLD}{''.join(self.prompt)}{C_RESET}▏")
@@ -1772,10 +1754,10 @@ class Tui:
                         f"{C_ACC}[r]{C_RESET}改名 {C_ACC}[o]{C_RESET}网页 {C_ACC}[q]{C_RESET}退出")
 
         add(f"  {C_BOLD}动态{C_RESET}")
-        room = max(2, height - len(lines) - len(side) - 1)
+        room = max(1, min(4, height - len(lines) - len(side) - 1))
         logs = list(LOG_LINES)[-room:]
         if not logs:
-            add(f"  {C_DIM} 暂无{C_RESET}")
+            add(f"    {C_DIM}暂无{C_RESET}")
         for ts, msg in logs:
             msg = str(msg).replace("\n", " ")
             msg = _clip_plain(msg, max(12, w - 14))
