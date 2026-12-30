@@ -10,6 +10,7 @@ import android.content.res.Configuration;
 import android.database.Cursor;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.media.projection.MediaProjectionManager;
 import android.net.Uri;
@@ -26,6 +27,7 @@ import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
@@ -107,13 +109,14 @@ public class MainActivity extends Activity {
 
     private TextView tvChip, tvHero, tvSub, tvStats, tvUp, tvHint, tvFiles, tvDev;
     private TextView tvThemeVal, tvDelayVal, tvAudioModeVal, tvAudioModeSetVal, tvAudioDelayVal, tvScanStat, fabPerm;
-    private Button btnMain, btnFix, btnSend, btnUplink, btnScan;
+    private Button btnMain, btnFix, btnSend, btnUplink;
+    private ImageView btnScan;
     private Switch swAutoReconnect;
     private ProgressBar levelBar;
     private EditText etText;
     private LinearLayout chipRow, llFiles, llDevices, contentHost;
     private View[] pages = new View[4];
-    private TextView[] tabs = new TextView[4];
+    private ImageView[] tabs = new ImageView[4];
     private TextView[] chips = new TextView[4];
     private int tab = 0;
     private boolean scanningDevices = false;
@@ -288,6 +291,33 @@ public class MainActivity extends Activity {
         return Typeface.create("sans-serif-medium", Typeface.NORMAL);
     }
 
+    private Drawable iconDrawable(String name) {
+        int id = getResources().getIdentifier("ic_al_" + name, "drawable", getPackageName());
+        if (id == 0) {
+            return null;
+        }
+        Drawable d = getResources().getDrawable(id, getTheme());
+        return d == null ? null : d.mutate();
+    }
+
+    private ImageView iconView(String name, int color, int boxDp, int iconDp) {
+        ImageView v = new ImageView(this);
+        v.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        v.setImageDrawable(iconDrawable(name));
+        v.setColorFilter(color);
+        int pad = Math.max(0, (boxDp - iconDp) / 2);
+        v.setPadding(dp(pad), dp(pad), dp(pad), dp(pad));
+        return v;
+    }
+
+    private ImageView iconButton(String name, int color, int bg, int wDp, int hDp, int iconDp) {
+        ImageView v = iconView(name, color, Math.min(wDp, hDp), iconDp);
+        v.setBackground(bg == cAccent ? accentGradient(16) : shape(bg, 16));
+        v.setClickable(true);
+        v.setFocusable(true);
+        return v;
+    }
+
 // ------------------------------------------------------------------ UI
     private View buildUi() {
         FrameLayout rootFrame = new FrameLayout(this);
@@ -371,20 +401,15 @@ public class MainActivity extends Activity {
         tblp.gravity = Gravity.CENTER_HORIZONTAL;
         column.addView(tabBar, tblp);
 
-        String[] tabGlyphs = {"⇄", "♪", "✉", "⚙"};
+        String[] tabIcons = {"connect", "audio", "chat", "settings"};
         String[] tabNames = {"连接", "音频", "消息", "设置"};
-        tabs = new TextView[4];
+        tabs = new ImageView[4];
         for (int i = 0; i < 4; i++) {
             final int idx = i;
-            TextView tab = new TextView(this);
-            tab.setText(tabGlyphs[i]);
+            ImageView tab = iconView(tabIcons[i], cDim, 40, 23);
             tab.setContentDescription(tabNames[i]);
-            tab.setGravity(Gravity.CENTER);
-            tab.setTextSize(16);
-            tab.setIncludeFontPadding(false);
-            tab.setTypeface(medium());
-            tab.setSingleLine(true);
-            tab.setPadding(0, 0, 0, 0);
+            tab.setClickable(true);
+            tab.setFocusable(true);
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(40), 1f);
             if (i > 0) {
                 lp.leftMargin = dp(4);
@@ -496,10 +521,10 @@ public class MainActivity extends Activity {
 
         LinearLayout modeCard = card(page, 20);
         modeCard.addView(label("设置"));
-        tvAudioModeVal = row(modeCard, "♪", "音频模式", "5 / 10 / 20ms · 手机和电脑同步", audioModeLabel(), cAccent,
+        tvAudioModeVal = row(modeCard, "audio", "音频模式", "5 / 10 / 20ms · 手机和电脑同步", audioModeLabel(), cAccent,
                 true, v -> chooseAudioMode());
         addDivider(modeCard);
-        tvAudioDelayVal = row(modeCard, "≈", "时延显示", "默认只显示总时延", delayModeLabel(), cAccent,
+        tvAudioDelayVal = row(modeCard, "delay", "时延显示", "默认只显示总时延", delayModeLabel(), cAccent,
                 true, v -> chooseDelayView());
         return page;
     }
@@ -520,12 +545,7 @@ public class MainActivity extends Activity {
         hp.bottomMargin = dp(12);
         parent.addView(hero, hp);
 
-        TextView heroIcon = new TextView(this);
-        heroIcon.setText("♪");
-        heroIcon.setTextColor(Color.WHITE);
-        heroIcon.setTextSize(20);
-        heroIcon.setGravity(Gravity.CENTER);
-        heroIcon.setIncludeFontPadding(false);
+        ImageView heroIcon = iconView("audio", Color.WHITE, 44, 24);
         heroIcon.setBackground(accentGradient(14));
         hero.addView(heroIcon, new LinearLayout.LayoutParams(dp(44), dp(44)));
 
@@ -725,12 +745,10 @@ public class MainActivity extends Activity {
         listHead.addView(tvScanStat, new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        btnScan = pill("↻", cSoft);
+        btnScan = iconButton("sync", cDim, cSoft, 36, 32, 16);
         btnScan.setContentDescription("刷新");
-        btnScan.setTextColor(cDim);
-        btnScan.setTextSize(13);
         btnScan.setOnClickListener(v -> refreshDeviceList());
-        listHead.addView(btnScan);
+        listHead.addView(btnScan, new LinearLayout.LayoutParams(dp(36), dp(32)));
 
         llDevices = new LinearLayout(this);
         llDevices.setOrientation(LinearLayout.VERTICAL);
@@ -776,10 +794,8 @@ public class MainActivity extends Activity {
         head.addView(tvFiles, new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        Button refresh = pill("↻", cSoft);
+        ImageView refresh = iconButton("sync", cText, cSoft, 36, 30, 16);
         refresh.setContentDescription("刷新电脑发来的文件");
-        refresh.setTextColor(cText);
-        refresh.setTextSize(13);
         refresh.setOnClickListener(v -> refreshFiles());
         head.addView(refresh, new LinearLayout.LayoutParams(dp(36), dp(30)));
 
@@ -795,10 +811,8 @@ public class MainActivity extends Activity {
         inputRow.setGravity(Gravity.BOTTOM | Gravity.CENTER_VERTICAL);
         composer.addView(inputRow);
 
-        Button attach = pill("+", cSoft);
+        ImageView attach = iconButton("add", cAccent, cSoft, 40, 40, 18);
         attach.setContentDescription("发送文件");
-        attach.setTextColor(cAccent);
-        attach.setTextSize(18);
         attach.setOnClickListener(v -> pickFile());
         LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(dp(40), dp(40));
         inputRow.addView(attach, alp);
@@ -851,12 +865,7 @@ public class MainActivity extends Activity {
         hero.setPadding(dp(16), dp(16), dp(16), dp(16));
         page.addView(hero);
 
-        TextView heroIcon = new TextView(this);
-        heroIcon.setText("⚙");
-        heroIcon.setTextColor(Color.WHITE);
-        heroIcon.setTextSize(19);
-        heroIcon.setGravity(Gravity.CENTER);
-        heroIcon.setIncludeFontPadding(false);
+        ImageView heroIcon = iconView("settings", Color.WHITE, 42, 22);
         heroIcon.setBackground(shape(0x33FFFFFF, 13));
         hero.addView(heroIcon, new LinearLayout.LayoutParams(dp(42), dp(42)));
 
@@ -886,19 +895,19 @@ public class MainActivity extends Activity {
         // 外观
         LinearLayout look = card(page, 20);
         look.addView(label("外观"));
-        tvThemeVal = row(look, "◐", "主题", "系统 / 浅 / 深", themeLabel(), cAccent,
+        tvThemeVal = row(look, "theme", "主题", "系统 / 浅 / 深", themeLabel(), cAccent,
                 true, v -> chooseTheme());
         addDivider(look);
-        tvDev = row(look, "✎", "设备名", "电脑端显示", deviceName, cDim,
+        tvDev = row(look, "edit", "设备名", "电脑端显示", deviceName, cDim,
                 true, v -> renameDevice());
         addDivider(look);
-        tvDelayVal = row(look, "≈", "时延显示", "默认只显示最关键的合计", delayModeLabel(), cAccent,
+        tvDelayVal = row(look, "delay", "时延显示", "默认只显示最关键的合计", delayModeLabel(), cAccent,
                 true, v -> chooseDelayView());
 
         // 连接
         LinearLayout conn = card(page, 20);
         conn.addView(label("连接"));
-        LinearLayout autoRow = settingRow(conn, "⟳", "自动重连", "断线后自动重连");
+        LinearLayout autoRow = settingRow(conn, "sync", "自动重连", "断线后自动重连");
         swAutoReconnect = new Switch(this);
         swAutoReconnect.setChecked(autoReconnect);
         swAutoReconnect.setPadding(0, 0, 0, 0);
@@ -908,34 +917,34 @@ public class MainActivity extends Activity {
             getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean("autoreconnect", checked).apply();
         });
         addDivider(conn);
-        tvAudioModeSetVal = row(conn, "♪", "音频模式", "5 / 10 / 20ms · 双端同步", audioModeLabel(), cAccent,
+        tvAudioModeSetVal = row(conn, "audio", "音频模式", "5 / 10 / 20ms · 双端同步", audioModeLabel(), cAccent,
                 true, v -> chooseAudioMode());
         addDivider(conn);
-        row(conn, "B", "后台保活", "电池优化", "", cDim,
+        row(conn, "battery", "后台保活", "电池优化", "", cDim,
                 true, v -> openSystem("android.settings.IGNORE_BATTERY_OPTIMIZATION_SETTINGS"));
         addDivider(conn);
-        row(conn, "⇄", "链路", MODE_NAMES[mode], "", cDim,
+        row(conn, "connect", "链路", MODE_NAMES[mode], "", cDim,
                 true, v -> switchTab(0));
 
         // 权限与授权
         LinearLayout perms = card(page, 20);
         perms.addView(label("权限与授权"));
-        row(perms, "!", "权限助手", "一键检查", "", cAccent,
+        row(perms, "warning", "权限助手", "一键检查", "", cAccent,
                 true, v -> showPermissionDialog());
         addDivider(perms);
-        row(perms, "D", "USB 调试", "USB 连接需开启", "", cDim,
+        row(perms, "usb", "USB 调试", "USB 连接需开启", "", cDim,
                 true, v -> openSystem(android.provider.Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS));
         addDivider(perms);
-        row(perms, "▶", "投音授权", "系统弹窗授权", "", cDim,
+        row(perms, "cast", "投音授权", "系统弹窗授权", "", cDim,
                 true, v -> toast("点「发送」开启并允许投音"));
 
         // 关于
         LinearLayout about = card(page, 20);
         about.addView(label("关于"));
-        row(about, "↻", "检查更新", "当前 v" + currentVersion(), "", cDim,
+        row(about, "sync", "检查更新", "当前 v" + currentVersion(), "", cDim,
                 true, v -> checkUpdate());
         addDivider(about);
-        row(about, "i", "AudioLink", "声音互传", "v" + currentVersion(), cDim, false, null);
+        row(about, "info", "AudioLink", "声音互传", "v" + currentVersion(), cDim, false, null);
         return page;
     }
 
@@ -1126,9 +1135,9 @@ public class MainActivity extends Activity {
         }
     }
 
-    private TextView row(LinearLayout parent, String glyph, String title, String sub,
+    private TextView row(LinearLayout parent, String iconName, String title, String sub,
                          String rightText, int rightColor, boolean arrow, View.OnClickListener click) {
-        LinearLayout r = settingRow(parent, glyph, title, sub);
+        LinearLayout r = settingRow(parent, iconName, title, sub);
         TextView right = new TextView(this);
         right.setText(rightText);
         right.setTextColor(rightColor);
@@ -1140,13 +1149,10 @@ public class MainActivity extends Activity {
         rlp.leftMargin = dp(8);
         r.addView(right, rlp);
         if (arrow) {
-            TextView ar = new TextView(this);
-            ar.setText("›");
-            ar.setTextColor(cDim);
-            ar.setTextSize(15);
-            ar.setIncludeFontPadding(false);
-            ar.setPadding(dp(5), 0, 0, 0);
-            r.addView(ar);
+            ImageView ar = iconView("chevron", cDim, 18, 14);
+            LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(dp(18), dp(18));
+            alp.leftMargin = dp(2);
+            r.addView(ar, alp);
         }
         if (click != null) {
             r.setOnClickListener(click);
@@ -1154,7 +1160,7 @@ public class MainActivity extends Activity {
         return right;
     }
 
-    private LinearLayout settingRow(LinearLayout parent, String glyph, String title, String sub) {
+    private LinearLayout settingRow(LinearLayout parent, String iconKey, String title, String sub) {
         LinearLayout r = new LinearLayout(this);
         r.setOrientation(LinearLayout.HORIZONTAL);
         r.setGravity(Gravity.CENTER_VERTICAL);
@@ -1163,12 +1169,7 @@ public class MainActivity extends Activity {
         r.setBackground(null);
         parent.addView(r);
 
-        TextView icon = new TextView(this);
-        icon.setText(glyph);
-        icon.setTextColor(cAccent);
-        icon.setTextSize(14);
-        icon.setGravity(Gravity.CENTER);
-        icon.setIncludeFontPadding(false);
+        ImageView icon = iconView(iconKey, cAccent, 32, 18);
         icon.setBackground(shape(tint(cAccent, 0.12f), 10));
         r.addView(icon, new LinearLayout.LayoutParams(dp(32), dp(32)));
 
@@ -1221,13 +1222,7 @@ public class MainActivity extends Activity {
         rlp.topMargin = dp(8);
         llDevices.addView(row, rlp);
 
-        TextView icon = new TextView(this);
-        icon.setText("PC");
-        icon.setTextColor(here ? cAccent : cDim);
-        icon.setTextSize(9.5f);
-        icon.setTypeface(medium());
-        icon.setGravity(Gravity.CENTER);
-        icon.setIncludeFontPadding(false);
+        ImageView icon = iconView("pc", here ? cAccent : cDim, 38, 20);
         icon.setBackground(shape(tint(here ? cAccent : cDim, 0.13f), 11));
         row.addView(icon, new LinearLayout.LayoutParams(dp(38), dp(38)));
 
@@ -1351,7 +1346,7 @@ public class MainActivity extends Activity {
                     continue;
                 }
                 boolean on = k == i;
-                tabs[k].setTextColor(on ? cOnAccent : cDim);
+                tabs[k].setColorFilter(on ? cOnAccent : cDim);
                 tabs[k].setBackground(on ? accentGradient(14) : null);
             }
         }
@@ -2235,13 +2230,7 @@ public class MainActivity extends Activity {
         bubble.setBackground(shapeStroke(cSoft, cLine, 16));
         bubble.setPadding(dp(10), dp(8), dp(8), dp(8));
 
-        TextView icon = new TextView(this);
-        icon.setText(isText(f.name) ? "T" : "▤");
-        icon.setTextColor(cAccent);
-        icon.setTextSize(12);
-        icon.setTypeface(medium());
-        icon.setGravity(Gravity.CENTER);
-        icon.setIncludeFontPadding(false);
+        ImageView icon = iconView("file", cAccent, 32, 18);
         icon.setBackground(shape(tint(cAccent, 0.12f), 10));
         bubble.addView(icon, new LinearLayout.LayoutParams(dp(32), dp(32)));
 
@@ -2281,9 +2270,8 @@ public class MainActivity extends Activity {
             bubble.addView(view, vlp);
         }
 
-        Button dl = pill("↓", cAccent);
+        ImageView dl = iconButton("download", Color.WHITE, cAccent, 34, 30, 16);
         dl.setContentDescription("下载");
-        dl.setTextSize(12);
         dl.setOnClickListener(v -> download(f.name));
         LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(dp(34), dp(30));
         dlp.leftMargin = dp(5);
@@ -2310,7 +2298,7 @@ public class MainActivity extends Activity {
 
         int maxW = Math.min(dp(320), (int) (getResources().getDisplayMetrics().widthPixels * 0.72f));
         TextView title = new TextView(this);
-        title.setText(it.file ? "↑ " + it.name : it.text);
+        title.setText(it.file ? "文件 · " + it.name : it.text);
         title.setTextColor(0xFFFFFFFF);
         title.setTextSize(12.5f);
         title.setLineSpacing(0, 1.15f);
