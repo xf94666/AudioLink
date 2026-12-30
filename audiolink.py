@@ -576,6 +576,7 @@ async def api_state(request: web.Request) -> web.Response:
             "phone_hw_ms": phone_hw,
             "phone_name": str(pl.get("name", "")) if phone_fresh else "",
             "full_total_ms": round(pc_total + phone_ms, 1) if phone_fresh and phone_ms > 0 else 0.0,
+            "latency_view": request.app.get("latency_view", "total"),
         }
     )
 
@@ -600,7 +601,32 @@ async def api_client_latency(request: web.Request) -> web.Response:
         "ts": time.time(),
     }
     request.app["phone_latency"] = info
-    return web.json_response({"ok": True})
+    pump: AudioPump = request.app["pump"]
+    pc_total = pump.cap_ms + pump.queue_ms
+    return web.json_response({
+        "ok": True,
+        "pc_cap_ms": round(pump.cap_ms, 1),
+        "pc_queue_ms": round(pump.queue_ms, 1),
+        "pc_total_ms": round(pc_total, 1),
+        "full_total_ms": round(pc_total + info["latency_ms"], 1) if info["latency_ms"] > 0 else 0.0,
+    })
+
+
+async def api_latency_view(request: web.Request) -> web.Response:
+    """切换延迟显示模式：total=只显示总时延，device=只显示本机分项，full=完整分项。"""
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    mode = str(data.get("view", "")).strip().lower()
+    if mode not in ("total", "device", "full"):
+        return web.json_response({"ok": False, "error": "view 必须是 total、device 或 full"}, status=400)
+    request.app["latency_view"] = mode
+    log(f"延迟显示模式: {LATENCY_VIEW_NAMES[mode]}")
+    return web.json_response({"ok": True, "latency_view": mode})
+
+
+LATENCY_VIEW_NAMES = {"total": "总时延", "device": "本机时延", "full": "完整分项"}
 
 
 # --------------------------------------------------------------------------- #
@@ -1013,6 +1039,12 @@ textarea:focus{border-color:var(--acc)}
       <button class="modebtn" data-mode="standard" id="m_std">标准 20ms</button>
       <button class="modebtn" data-mode="ultra" id="m_ultra">极低 5ms</button>
     </div>
+    <div class="row" style="margin-top:8px;gap:8px">
+      <span class="mono" style="flex:none">延迟显示</span>
+      <button class="lvbtn modebtn on" data-lv="total">总时延</button>
+      <button class="lvbtn modebtn" data-lv="device">本机</button>
+      <button class="lvbtn modebtn" data-lv="full">完整分项</button>
+    </div>
     <div class="mono" id="ainfo" style="margin-top:8px"></div>
     <div class="note" style="margin-top:8px">保持本页在前台、屏幕常亮；熄屏后浏览器会暂停音频。</div>
   </div>
@@ -1205,7 +1237,19 @@ function teardown(msg) {
 
 $('#abtn').onclick = () => { if (ctx) teardown('未开始'); else startAudio(); };
 $('#vol').oninput = e => { if (gain) gain.gain.value = e.target.value / 100; };
+document.querySelectorAll('.lvbtn').forEach(b => {
+  b.onclick = async () => {
+    try {
+      const r = await fetch('/api/latency_view', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ view: b.dataset.lv })
+      });
+      if (r.ok) document.querySelectorAll('.lvbtn').forEach(x => x.classList.toggle('on', x === b));
+    } catch (e) {}
+  };
+});
 document.querySelectorAll('.modebtn').forEach(b => {
+  if (b.classList.contains('lvbtn')) return;
   b.onclick = async () => {
     try {
       await fetch('/api/mode', {
@@ -1308,7 +1352,7 @@ setInterval(async () => {
   try {
     const d = await (await fetch('/api/state', { cache: 'no-store' })).json();
     const curMode = d.audio_mode || (d.frame_ms === 5 ? 'ultra' : (d.frame_ms === 20 ? 'standard' : 'low'));
-    document.querySelectorAll('.modebtn').forEach(b => b.classList.toggle('on', b.dataset.mode === curMode));
+    document.querySelectorAll('.modebtn:not(.lvbtn)').forEach(b => b.classList.toggle('on', b.dataset.mode === curMode));
     const on = !!d.uplink_active;
     $('#udot').className = 'dot' + (on ? ' on' : (d.uplink_error ? ' warn' : ''));
     $('#ustat').textContent = on ? '正在播放' : (d.uplink_error ? '电脑音频异常' : '未开始');
@@ -1319,15 +1363,24 @@ setInterval(async () => {
       $('#uinfo').textContent = d.uplink_error || '';
     }
     if (!ctx) {
+      document.querySelectorAll('.lvbtn').forEach(b => b.classList.toggle('on', b.dataset.lv === (d.latency_view || 'total')));
       if (d.audio_active) {
-        let s = '采集 ' + d.pc_cap_ms + 'ms · 排队 ' + d.pc_queue_ms + 'ms';
-        if (d.phone_latency_ms > 0) {
-          s += ' · 手机环形 ' + d.phone_ring_ms + 'ms + 系统 ' + d.phone_hw_ms + 'ms';
-          if (d.full_total_ms > 0) s += ' · 全链路 ~' + d.full_total_ms + 'ms';
+        const view = d.latency_view || 'total';
+        const hasPhone = d.phone_latency_ms > 0;
+        if (view === 'total') {
+          $('#ainfo').textContent = hasPhone ? ('总时延 ~' + d.full_total_ms + 'ms') : '总时延 — · 等待手机上报';
+        } else if (view === 'device') {
+          $('#ainfo').textContent = '本机（电脑）采集 ' + d.pc_cap_ms + 'ms + 排队 ' + d.pc_queue_ms + 'ms = ' + d.pc_total_ms + 'ms';
         } else {
-          s += ' · 等待手机上报时延';
+          let s = '采集 ' + d.pc_cap_ms + 'ms · 排队 ' + d.pc_queue_ms + 'ms';
+          if (hasPhone) {
+            s += ' · 手机环形 ' + d.phone_ring_ms + 'ms + 系统 ' + d.phone_hw_ms + 'ms';
+            if (d.full_total_ms > 0) s += ' · 合计 ~' + d.full_total_ms + 'ms';
+          } else {
+            s += ' · 手机等待上报';
+          }
+          $('#ainfo').textContent = s;
         }
-        $('#ainfo').textContent = s;
       } else {
         $('#ainfo').textContent = d.error ? ('电脑端音频异常：' + d.error) : '';
       }
@@ -1719,6 +1772,11 @@ class Tui:
             self.app["adb"]["status"] = st
             self.app["lan_ips"] = lan_ips()
             log(f"已刷新设备 · {st}")
+        elif ch in ("d", "D"):
+            cur = self.app.get("latency_view", "total")
+            nxt = {"total": "device", "device": "full", "full": "total"}.get(cur, "total")
+            self.app["latency_view"] = nxt
+            log(f"延迟显示: {LATENCY_VIEW_NAMES[nxt]}")
         elif ch in ("f", "F"):
             pump: AudioPump = self.app["pump"]
             cur = pump.frame_ms
@@ -1760,15 +1818,23 @@ class Tui:
         target = di["devices"].get(selected, {}).get("name") or "手机"
         mode_name = {5: "极低延迟 5ms", 10: "低延迟 10ms", 20: "标准 20ms"}.get(pump.frame_ms, f"{pump.frame_ms}ms")
         pl = app.get("phone_latency") or {}
+        view = app.get("latency_view", "total")
+        if view not in LATENCY_VIEW_NAMES:
+            view = "total"
+        pc_total = pump.cap_ms + pump.queue_ms
         phone_fresh = bool(pl) and pump.active and pump.frame_ms > 0 and (now - pl.get("ts", 0) <= 3.0) and int(pl.get("latency_ms", 0)) > 0
         if phone_fresh:
             _phone_ms = int(pl.get("latency_ms", 0))
-            _full_ms = pump.cap_ms + pump.queue_ms + _phone_ms
-            latency_txt = f"{_full_ms:.0f}ms"
+            _full_ms = pc_total + _phone_ms
         else:
             _phone_ms = 0
             _full_ms = 0.0
-            latency_txt = "以手机端为准"
+        if view == "device":
+            latency_txt = f"{pc_total:.1f}ms"
+        elif phone_fresh:
+            latency_txt = f"{_full_ms:.0f}ms"
+        else:
+            latency_txt = "等待手机上报"
         lines: list[str] = []
 
         def add(x: str = "") -> None:
@@ -1831,13 +1897,20 @@ class Tui:
         else:
             add(f"    {C_DIM}○ 未接收（手机点「发送」后开始）{C_RESET}")
         add(f"  {C_DIM}模式 {mode_name} · 48kHz 立体声 · 缓冲 {pump.queue.maxsize} 帧{C_RESET}")
-        if phone_fresh:
-            _ring = int(pl.get("ring_ms", 0))
-            _hw = int(pl.get("hw_ms", 0))
-            add(f"  {C_DIM}延迟 电脑采集 {pump.cap_ms:.1f}ms · 服务器排队 {pump.queue_ms:.1f}ms · "
-                f"手机环形 {_ring}ms + 系统 {_hw}ms = 合计 {_full_ms:.0f}ms{C_RESET}")
+        if view == "device":
+            add(f"  {C_DIM}延迟 本机（电脑）采集 {pump.cap_ms:.1f}ms + 服务器排队 {pump.queue_ms:.1f}ms = {pc_total:.1f}ms{C_RESET}")
+        elif view == "full":
+            if phone_fresh:
+                _ring = int(pl.get("ring_ms", 0))
+                _hw = int(pl.get("hw_ms", 0))
+                add(f"  {C_DIM}延迟 电脑采集 {pump.cap_ms:.1f}ms · 服务器排队 {pump.queue_ms:.1f}ms · "
+                    f"手机环形 {_ring}ms + 系统 {_hw}ms = 合计 {_full_ms:.0f}ms{C_RESET}")
+            else:
+                add(f"  {C_DIM}延迟 电脑采集 {pump.cap_ms:.1f}ms · 服务器排队 {pump.queue_ms:.1f}ms · 手机等待上报{C_RESET}")
+        elif phone_fresh:
+            add(f"  {C_DIM}延迟 总时延 {_full_ms:.0f}ms{C_RESET}")
         else:
-            add(f"  {C_DIM}延迟 电脑采集 {pump.cap_ms:.1f}ms · 服务器排队 {pump.queue_ms:.1f}ms · 手机时延 {latency_txt}{C_RESET}")
+            add(f"  {C_DIM}延迟 总时延 —（等待手机上报）{C_RESET}")
         add()
 
         # 动态（最多 4 行）
@@ -1845,8 +1918,8 @@ class Tui:
         if self.prompt is not None:
             side.append(f"  电脑名（回车保存 / Esc 取消）: {C_BOLD}{''.join(self.prompt)}{C_RESET}▏")
         else:
-            side.append(f"  {C_ACC}[1-9]{C_RESET}设备 {C_ACC}[s]{C_RESET}刷新 {C_ACC}[f]{C_RESET}模式 {C_ACC}[m]{C_RESET}静音 "
-                        f"{C_ACC}[r]{C_RESET}改名 {C_ACC}[o]{C_RESET}网页 {C_ACC}[q]{C_RESET}退出")
+            side.append(f"  {C_ACC}[1-9]{C_RESET}设备 {C_ACC}[s]{C_RESET}刷新 {C_ACC}[f]{C_RESET}模式 {C_ACC}[d]{C_RESET}时延 "
+                        f"{C_ACC}[m]{C_RESET}静音 {C_ACC}[r]{C_RESET}改名 {C_ACC}[o]{C_RESET}网页 {C_ACC}[q]{C_RESET}退出")
 
         add(f"  {C_BOLD}动态{C_RESET}")
         room = max(1, min(4, height - len(lines) - len(side) - 1))
@@ -1880,6 +1953,8 @@ async def run(args: argparse.Namespace) -> None:
     app["outbox"] = outbox
     app["uplinks"] = {}
     app["port"] = args.port
+    app["phone_latency"] = {}
+    app["latency_view"] = "total"
     app["start_ts"] = time.time()
     app["lan_ips"] = lan_ips()
     app["adb"] = {"status": ""}
@@ -1899,6 +1974,7 @@ async def run(args: argparse.Namespace) -> None:
     app.router.add_post("/api/select", api_select)
     app.router.add_post("/api/mode", api_mode)
     app.router.add_post("/api/client_latency", api_client_latency)
+    app.router.add_post("/api/latency_view", api_latency_view)
     app.router.add_post("/api/pcname", api_pc_name)
     app.router.add_get("/api/files", api_files)
     app.router.add_post("/api/upload", api_upload)

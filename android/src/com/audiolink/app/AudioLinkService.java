@@ -14,10 +14,14 @@ import android.os.Build;
 import android.os.IBinder;
 import android.os.PowerManager;
 
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+
+import org.json.JSONObject;
 
 /**
  * 前台服务：维持 WebSocket 音频流并写入 AudioTrack。
@@ -46,6 +50,8 @@ public class AudioLinkService extends Service {
     public static volatile int latencyMs = 0;
     public static volatile int ringMs = 0;
     public static volatile int hwMs = 0;
+    /** 电脑端采集 + 队列耗时（由服务端在时延上报响应中返回）。 */
+    public static volatile int pcTotalMs = 0;
 
     private WsClient ws;
     private AudioTrack track;
@@ -107,6 +113,7 @@ public class AudioLinkService extends Service {
         latencyMs = 0;
         ringMs = 0;
         hwMs = 0;
+        pcTotalMs = 0;
         worker = new Thread(this::streamLoop, "audiolink-stream");
         worker.start();
     }
@@ -232,7 +239,18 @@ public class AudioLinkService extends Service {
             try (OutputStream os = c.getOutputStream()) {
                 os.write(body.getBytes(StandardCharsets.UTF_8));
             }
-            c.getResponseCode();
+            if (c.getResponseCode() == 200) {
+                StringBuilder sb = new StringBuilder();
+                try (BufferedReader br = new BufferedReader(
+                        new InputStreamReader(c.getInputStream(), StandardCharsets.UTF_8))) {
+                    String line;
+                    while ((line = br.readLine()) != null) {
+                        sb.append(line);
+                    }
+                }
+                JSONObject j = new JSONObject(sb.toString());
+                pcTotalMs = (int) Math.round(j.optDouble("pc_total_ms", 0.0));
+            }
         } catch (Exception ignored) {
         } finally {
             if (c != null) {
@@ -286,6 +304,7 @@ public class AudioLinkService extends Service {
         latencyMs = 0;
         ringMs = 0;
         hwMs = 0;
+        pcTotalMs = 0;
         AudioTrack t = track;
         track = null;
         if (t != null) {

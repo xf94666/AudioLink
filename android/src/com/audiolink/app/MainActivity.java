@@ -60,6 +60,10 @@ public class MainActivity extends Activity {
     private static final int MODE_BT = 3;
     private static final String[] MODE_NAMES = {"自动", "USB", "WiFi", "蓝牙"};
 
+    private static final int DLY_TOTAL = 0;   // 默认只显示全链路总时延
+    private static final int DLY_DEVICE = 1;  // 只显示当前设备（手机）自身时延分项
+    private static final int DLY_FULL = 2;    // 全过程分项 + 合计
+
     private final Handler ui = new Handler(Looper.getMainLooper());
 
     private volatile String host = null;
@@ -69,6 +73,7 @@ public class MainActivity extends Activity {
     private String deviceName = "";
     private String pcName = "";
     private int mode = MODE_AUTO;
+    private int delayMode = DLY_TOTAL;
     private String themeMode = "auto";
     private boolean autoReconnect = true;
     private boolean manualDisconnect = false;
@@ -77,7 +82,7 @@ public class MainActivity extends Activity {
     private int cBg, cCard, cText, cDim, cAccent, cLine, cSoft, cOk, cWarn, cDanger, cOnAccent;
 
     private TextView tvChip, tvHero, tvSub, tvStats, tvUp, tvHint, tvSendStat, tvUpload, tvFiles, tvDev;
-    private TextView tvThemeVal, tvScanStat, fabPerm;
+    private TextView tvThemeVal, tvDelayVal, tvScanStat, fabPerm;
     private Button btnMain, btnFix, btnSend, btnUplink, btnScan;
     private Switch swAutoReconnect;
     private ProgressBar levelBar;
@@ -129,6 +134,8 @@ public class MainActivity extends Activity {
         }
         getWindow().getDecorView().setSystemUiVisibility(uiFlags);
         mode = getSharedPreferences(PREFS, MODE_PRIVATE).getInt("mode", MODE_AUTO);
+        delayMode = getSharedPreferences(PREFS, MODE_PRIVATE).getInt("delay_view", DLY_TOTAL);
+        if (delayMode < DLY_TOTAL || delayMode > DLY_FULL) delayMode = DLY_TOTAL;
         deviceName = getSharedPreferences(PREFS, MODE_PRIVATE).getString("devname", Build.MODEL);
         autoReconnect = getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean("autoreconnect", true);
         setContentView(buildUi());
@@ -873,7 +880,7 @@ public class MainActivity extends Activity {
         heroText.addView(heroTitle);
 
         TextView heroSub = new TextView(this);
-        heroSub.setText("外观 · 连接 · 权限");
+        heroSub.setText("外观 · 延迟 · 连接 · 权限");
         heroSub.setTextColor(0xCCFFFFFF);
         heroSub.setTextSize(10.5f);
         heroSub.setIncludeFontPadding(false);
@@ -888,6 +895,9 @@ public class MainActivity extends Activity {
         addDivider(look);
         tvDev = row(look, "✎", "设备名", "电脑端显示", deviceName, cDim,
                 true, v -> renameDevice());
+        addDivider(look);
+        tvDelayVal = row(look, "≈", "时延显示", "默认只显示最关键的合计", delayModeLabel(), cAccent,
+                true, v -> chooseDelayView());
 
         // 连接
         LinearLayout conn = card(page, 20);
@@ -932,6 +942,27 @@ public class MainActivity extends Activity {
 
     private String themeLabel() {
         return "dark".equals(themeMode) ? "深色" : ("light".equals(themeMode) ? "浅色" : "跟随系统");
+    }
+
+    private String delayModeLabel() {
+        if (delayMode == DLY_DEVICE) return "本机时延";
+        if (delayMode == DLY_FULL) return "完整分项";
+        return "总时延";
+    }
+
+    private void chooseDelayView() {
+        final String[] names = {"总时延（只显示全链路合计）", "本机时延（仅当前设备）", "完整分项（各部分 + 合计）"};
+        new AlertDialog.Builder(this, dialogTheme())
+                .setTitle("时延显示")
+                .setSingleChoiceItems(names, delayMode, (d, which) -> {
+                    delayMode = which;
+                    getSharedPreferences(PREFS, MODE_PRIVATE).edit().putInt("delay_view", delayMode).apply();
+                    if (tvDelayVal != null) tvDelayVal.setText(delayModeLabel());
+                    d.dismiss();
+                    refreshStatus();
+                })
+                .setNegativeButton("取消", null)
+                .show();
     }
 
     private TextView row(LinearLayout parent, String glyph, String title, String sub,
@@ -1900,14 +1931,7 @@ public class MainActivity extends Activity {
                 tvStats.setText("48 kHz · 10ms 低延迟");
             }
         } else if (active) {
-            if (AudioLinkService.hwMs > 0) {
-                tvStats.setText("48 kHz · 时延 ~" + AudioLinkService.latencyMs + "ms · 环形 "
-                        + AudioLinkService.ringMs + "ms + 系统 " + AudioLinkService.hwMs
-                        + "ms · 电平 " + AudioLinkService.level + "%");
-            } else {
-                tvStats.setText("48 kHz · 时延 ~" + AudioLinkService.latencyMs + "ms · 缓冲 "
-                        + AudioLinkService.bufferMs + "ms · 电平 " + AudioLinkService.level + "%");
-            }
+            tvStats.setText(delayStatsText());
         } else if (!connecting) {
             String hs = tvHero.getText().toString();
             if (!hs.contains("断开") && !hs.contains("未") && !hs.contains("没") && !hs.startsWith("正在")) {
@@ -1923,6 +1947,29 @@ public class MainActivity extends Activity {
                 tvHero.setText("准备就绪");
             }
         }
+    }
+
+    private String delayStatsText() {
+        int own = AudioLinkService.latencyMs;
+        int ring = AudioLinkService.ringMs;
+        int hw = AudioLinkService.hwMs;
+        int buffer = AudioLinkService.bufferMs;
+        int pc = AudioLinkService.pcTotalMs;
+        int total = pc > 0 ? pc + own : 0;
+        String level = "电平 " + AudioLinkService.level + "%";
+        String ownDetail = hw > 0 ? ("环形 " + ring + "ms + 系统 " + hw + "ms")
+                : ("缓冲 " + buffer + "ms");
+        if (delayMode == DLY_DEVICE) {
+            return "48 kHz · 本机时延 ~" + own + "ms（" + ownDetail + "）· " + level;
+        }
+        if (delayMode == DLY_FULL) {
+            String s = "48 kHz · " + (total > 0 ? "总时延 ~" + total + "ms" : "总时延 —")
+                    + " · 本机 " + own + "ms（" + ownDetail + "）";
+            if (pc > 0) s += " · 电脑 " + pc + "ms";
+            return s + " · " + level;
+        }
+        if (total > 0) return "48 kHz · 总时延 ~" + total + "ms · " + level;
+        return "48 kHz · 时延 ~" + own + "ms · " + level;
     }
 
     // ------------------------------------------------------------------ 文本
