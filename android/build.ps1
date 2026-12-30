@@ -33,7 +33,10 @@ $classes = Get-ChildItem (Join-Path $out "classes") -Recurse -Filter *.class | F
 if ($LASTEXITCODE -ne 0) { throw "d8 failed" }
 
 Write-Host "[3/6] aapt2 link"
-& $aapt2 link -o (Join-Path $out "base.apk") -I $androidJar --manifest (Join-Path $root "AndroidManifest.xml") --min-sdk-version 26 --target-sdk-version 34
+$resZip = Join-Path $out "res.zip"
+& $aapt2 compile --dir (Join-Path $root "res") -o $resZip
+if ($LASTEXITCODE -ne 0) { throw "aapt2 compile failed" }
+& $aapt2 link -o (Join-Path $out "base.apk") -I $androidJar --manifest (Join-Path $root "AndroidManifest.xml") -R $resZip --min-sdk-version 26 --target-sdk-version 34
 if ($LASTEXITCODE -ne 0) { throw "aapt2 link failed" }
 
 Write-Host "[4/6] add classes.dex"

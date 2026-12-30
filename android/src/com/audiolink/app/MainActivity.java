@@ -33,9 +33,13 @@ import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.util.ArrayList;
 import java.util.List;
+import org.json.JSONObject;
 
 /**
  * 单页界面：选一种连接方式（自动 / USB / WiFi / 蓝牙）即可用。
@@ -872,7 +876,10 @@ public class MainActivity extends Activity {
         // 关于
         LinearLayout about = card(page, 20);
         about.addView(label("关于"));
-        row(about, "i", "AudioLink", "声音互传", "", cDim, false, null);
+        row(about, "↻", "检查更新", "当前 v" + currentVersion(), "", cDim,
+                true, v -> checkUpdate());
+        addDivider(about);
+        row(about, "i", "AudioLink", "声音互传", "v" + currentVersion(), cDim, false, null);
         return page;
     }
 
@@ -2096,6 +2103,98 @@ public class MainActivity extends Activity {
             return String.format("%.1f KB", n / 1024.0);
         }
         return String.format("%.1f MB", n / 1048576.0);
+    }
+
+    // ------------------------------------------------------------------ 更新
+    private String currentVersion() {
+        try {
+            return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+        } catch (Exception e) {
+            return "1.0";
+        }
+    }
+
+    private static int compareVersion(String a, String b) {
+        String[] x = a.split("\\.");
+        String[] y = b.split("\\.");
+        int n = Math.max(x.length, y.length);
+        for (int i = 0; i < n; i++) {
+            int xi = i < x.length ? parseIntSafe(x[i]) : 0;
+            int yi = i < y.length ? parseIntSafe(y[i]) : 0;
+            if (xi != yi) {
+                return xi > yi ? 1 : -1;
+            }
+        }
+        return 0;
+    }
+
+    private static int parseIntSafe(String s) {
+        try {
+            return Integer.parseInt(s.replaceAll("[^0-9].*$", ""));
+        } catch (Exception e) {
+            return 0;
+        }
+    }
+
+    private void checkUpdate() {
+        final String current = currentVersion();
+        toast("正在检查更新…");
+        new Thread(() -> {
+            HttpURLConnection conn = null;
+            try {
+                URL url = new URL("https://api.github.com/repos/xf94666/AudioLink/releases/latest");
+                conn = (HttpURLConnection) url.openConnection();
+                conn.setConnectTimeout(6000);
+                conn.setReadTimeout(6000);
+                conn.setRequestProperty("Accept", "application/vnd.github+json");
+                conn.setRequestProperty("User-Agent", "AudioLink");
+                int code = conn.getResponseCode();
+                if (code == 404) {
+                    ui.post(() -> toast("暂无发布版本"));
+                    return;
+                }
+                if (code != 200) {
+                    final int c = code;
+                    ui.post(() -> toast("检查更新失败：HTTP " + c));
+                    return;
+                }
+                InputStream in = conn.getInputStream();
+                ByteArrayOutputStream bo = new ByteArrayOutputStream();
+                byte[] buf = new byte[4096];
+                int n;
+                while ((n = in.read(buf)) > 0) {
+                    bo.write(buf, 0, n);
+                }
+                in.close();
+                JSONObject o = new JSONObject(bo.toString("UTF-8"));
+                final String tag = o.optString("tag_name", "").replaceFirst("^[vV]", "");
+                final String page = o.optString("html_url", "");
+                if (tag.isEmpty()) {
+                    ui.post(() -> toast("暂无发布版本"));
+                    return;
+                }
+                if (compareVersion(tag, current) > 0) {
+                    ui.post(() -> new AlertDialog.Builder(this)
+                            .setTitle("发现新版本 v" + tag)
+                            .setMessage("当前版本 v" + current + "，是否打开下载页面？")
+                            .setPositiveButton("去下载", (d, w) -> {
+                                if (!page.isEmpty()) {
+                                    startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(page)));
+                                }
+                            })
+                            .setNegativeButton("取消", null)
+                            .show());
+                } else {
+                    ui.post(() -> toast("已是最新版本 v" + current));
+                }
+            } catch (Exception e) {
+                ui.post(() -> toast("检查更新失败：" + e.getMessage()));
+            } finally {
+                if (conn != null) {
+                    conn.disconnect();
+                }
+            }
+        }).start();
     }
 
     private void toast(String msg) {
