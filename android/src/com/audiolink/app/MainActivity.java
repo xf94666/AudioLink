@@ -1900,8 +1900,14 @@ public class MainActivity extends Activity {
                 tvStats.setText("48 kHz · 10ms 低延迟");
             }
         } else if (active) {
-            tvStats.setText("48 kHz · 时延 ~" + AudioLinkService.latencyMs + "ms · 缓冲 "
-                    + AudioLinkService.bufferMs + "ms · 电平 " + AudioLinkService.level + "%");
+            if (AudioLinkService.hwMs > 0) {
+                tvStats.setText("48 kHz · 时延 ~" + AudioLinkService.latencyMs + "ms · 环形 "
+                        + AudioLinkService.ringMs + "ms + 系统 " + AudioLinkService.hwMs
+                        + "ms · 电平 " + AudioLinkService.level + "%");
+            } else {
+                tvStats.setText("48 kHz · 时延 ~" + AudioLinkService.latencyMs + "ms · 缓冲 "
+                        + AudioLinkService.bufferMs + "ms · 电平 " + AudioLinkService.level + "%");
+            }
         } else if (!connecting) {
             String hs = tvHero.getText().toString();
             if (!hs.contains("断开") && !hs.contains("未") && !hs.contains("没") && !hs.startsWith("正在")) {

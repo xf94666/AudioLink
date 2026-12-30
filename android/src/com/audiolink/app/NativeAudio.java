@@ -22,6 +22,12 @@ public final class NativeAudio {
     /** 环形缓冲 + AAudio stream 缓冲大小（毫秒）。 */
     public static native int getBufferMs();
 
+    /** 环形缓冲排队（毫秒）。 */
+    public static native int getRingMs();
+
+    /** AAudio 硬件/系统排队（毫秒）。 */
+    public static native int getHwMs();
+
     public static native int getXruns();
 
     public static native boolean isRunning();
