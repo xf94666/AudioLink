@@ -1010,6 +1010,9 @@ public class MainActivity extends Activity {
         row(about, "sync", "检查更新", "当前 v" + currentVersion(), "", cDim,
                 true, v -> checkUpdate());
         addDivider(about);
+        row(about, "info", "关于项目", "打开 GitHub 页面", "", cAccent,
+                true, v -> openGithub());
+        addDivider(about);
         row(about, "info", "AudioLink", "声音互传", "v" + currentVersion(), cDim, false, null);
         return page;
     }
@@ -2663,6 +2666,15 @@ public class MainActivity extends Activity {
             return Integer.parseInt(s.replaceAll("[^0-9].*$", ""));
         } catch (Exception e) {
             return 0;
+        }
+    }
+
+    private void openGithub() {
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW,
+                    Uri.parse("https://github.com/xf94666/AudioLink")));
+        } catch (Exception e) {
+            toast("没能打开浏览器：" + e.getMessage());
         }
     }
 
