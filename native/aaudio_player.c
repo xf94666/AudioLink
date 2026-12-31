@@ -7,18 +7,30 @@
 #include <string.h>
 #include <time.h>
 
-// 极简实时 PCM 环形缓冲：最多一帧（10ms=480 帧或 5ms=240 帧），满时丢最旧帧。
-#define MAX_RING_FRAMES 480
-#define FRAME_BYTES 4          // 48kHz 立体声 16bit = 4 字节/帧
+// 播放端抖动缓冲：200ms 容量，起始预缓冲 10~20ms，带慢速自适应重采样。
+// 之前只有 10ms 容量，网络/线程稍有抖动就丢最旧采样或补零，听感发糊、断续；
+// 固定 200ms 又会让两端时钟差慢慢把延迟堆到 200ms，所以用轻微变速把水位拉回目标。
+#define RING_FRAMES 9600          // 200ms @ 48kHz
+#define FRAME_BYTES 4             // 48kHz 立体声 16bit = 4 字节/帧
 #define SAMPLE_RATE 48000
+#define MIN_PREFILL_FRAMES 480    // 10ms
+#define MAX_PREFILL_FRAMES 960    // 20ms
 
 static AAudioStream *g_stream = NULL;
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
-static uint8_t g_buf[MAX_RING_FRAMES * FRAME_BYTES];
-static int32_t g_ring_frames = MAX_RING_FRAMES;
-static int64_t g_read = 0;   // 已消费帧计数
-static int64_t g_write = 0;  // 已写入帧计数
+static uint8_t g_buf[RING_FRAMES * FRAME_BYTES];
+static int64_t g_write = 0;       // 已写入帧计数
+static double g_read = 0.0;       // 已消费帧位置（小数用于重采样）
+static int32_t g_primed = 0;      // 已攒够预缓冲并开始出声
+static int32_t g_prefill_frames = 960;  // 当前预缓冲目标帧数（10~120ms 可调）
+static int32_t g_prefill_ms = 20;       // 缓冲模式对应的预缓冲毫秒数（低延迟20/平衡50/稳定100）
 static atomic_int g_running = 0;
+
+static int32_t prefill_frames_for_ms(int32_t ms) {
+    if (ms < 10) ms = 10;
+    if (ms > 120) ms = 120;
+    return SAMPLE_RATE * ms / 1000;
+}
 
 static int64_t now_ns(void) {
     struct timespec ts;
@@ -26,24 +38,54 @@ static int64_t now_ns(void) {
     return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
 }
 
+static const int16_t *ring_frame(int64_t idx) {
+    return (const int16_t *)(g_buf + (size_t)(idx % RING_FRAMES) * FRAME_BYTES);
+}
+
+static int16_t clamp16(double v) {
+    int x = (int)(v >= 0.0 ? v + 0.5 : v - 0.5);
+    if (x > 32767) x = 32767;
+    if (x < -32768) x = -32768;
+    return (int16_t)x;
+}
+
 static int32_t data_cb(AAudioStream *stream, void *userData, void *audioData, int32_t numFrames) {
     (void)stream; (void)userData;
     uint8_t *out = (uint8_t *)audioData;
     int32_t got = 0;
     pthread_mutex_lock(&g_lock);
-    int32_t cap = g_ring_frames > 0 ? g_ring_frames : MAX_RING_FRAMES;
-    int64_t avail = g_write - g_read;
-    if (avail > 0) {
-        int32_t take = avail < numFrames ? (int32_t)avail : numFrames;
-        int64_t pos = g_read % cap;
-        int32_t first = cap - (int32_t)pos;
-        if (first > take) first = take;
-        memcpy(out, g_buf + (size_t)pos * FRAME_BYTES, (size_t)first * FRAME_BYTES);
-        if (take > first) {
-            memcpy(out + (size_t)first * FRAME_BYTES, g_buf, (size_t)(take - first) * FRAME_BYTES);
+    double avail = (double)g_write - g_read;
+    if (!g_primed && avail >= (double)g_prefill_frames) {
+        g_primed = 1;
+    }
+    if (g_primed && avail >= 2.0) {
+        // 水位高于目标 -> 略微加快消费；低于目标 -> 略微放慢，避免长期漂移或频繁丢帧。
+        double err = avail - (double)g_prefill_frames;
+        double step = 1.0 + err * 4e-6;
+        if (step < 0.995) step = 0.995;
+        if (step > 1.005) step = 1.005;
+        int16_t *out16 = (int16_t *)out;
+        for (int32_t f = 0; f < numFrames; f++) {
+            if (g_read + 1.0 >= (double)g_write) {
+                break;
+            }
+            int64_t i0 = (int64_t)g_read;
+            double frac = g_read - (double)i0;
+            const int16_t *a = ring_frame(i0);
+            const int16_t *b = ring_frame(i0 + 1);
+            double l = (double)a[0] + ((double)b[0] - (double)a[0]) * frac;
+            double r = (double)a[1] + ((double)b[1] - (double)a[1]) * frac;
+            out16[f * 2] = clamp16(l);
+            out16[f * 2 + 1] = clamp16(r);
+            g_read += step;
+            got++;
         }
-        g_read += take;
-        got = take;
+        if (got < numFrames) {
+            // 欠载：剩余部分补零，并重新等待预缓冲，避免碎音
+            g_primed = 0;
+        }
+    } else if (g_primed) {
+        g_primed = 0;
     }
     pthread_mutex_unlock(&g_lock);
     if (got < numFrames) {
@@ -85,9 +127,10 @@ JNIEXPORT jint JNICALL Java_com_audiolink_app_NativeAudio_start(
         return (jint)(r != AAUDIO_OK ? r : -1001);
     }
     pthread_mutex_lock(&g_lock);
-    g_ring_frames = MAX_RING_FRAMES;
-    g_read = 0;
     g_write = 0;
+    g_read = 0.0;
+    g_primed = 0;
+    g_prefill_frames = prefill_frames_for_ms(g_prefill_ms);
     pthread_mutex_unlock(&g_lock);
     atomic_store(&g_running, 1);
     r = AAudioStream_requestStart(g_stream);
@@ -107,35 +150,51 @@ JNIEXPORT void JNICALL Java_com_audiolink_app_NativeAudio_write(JNIEnv *env, jcl
     if (len < FRAME_BYTES) return;
     jbyte *bytes = (*env)->GetByteArrayElements(env, data, NULL);
     if (bytes == NULL) return;
+    const uint8_t *src = (const uint8_t *)bytes;
     int32_t inFrames = len / FRAME_BYTES;
-    pthread_mutex_lock(&g_lock);
-    // 自动跟随服务器发来的帧长：5ms(240 帧) 时环形缓冲缩到 5ms；10ms(480 帧) 时保持 10ms。
-    int32_t cap = g_ring_frames;
-    if (inFrames >= 120 && inFrames <= MAX_RING_FRAMES && inFrames != cap) {
-        cap = inFrames;
-        g_ring_frames = cap;
-        g_read = 0;
-        g_write = 0;
+    if (inFrames > RING_FRAMES) {
+        // 超大帧：只保留最后 200ms，且只移动 src，不移动用于释放的 bytes 指针
+        src += (size_t)(inFrames - RING_FRAMES) * FRAME_BYTES;
+        inFrames = RING_FRAMES;
     }
-    if (inFrames > cap) {
-        bytes += (inFrames - cap) * FRAME_BYTES;
-        inFrames = cap;
+    if (inFrames > 0) {
+        pthread_mutex_lock(&g_lock);
+        double avail = (double)g_write - g_read;
+        if (avail + (double)inFrames > (double)RING_FRAMES) {
+            // 只有缓冲真正堆满（>200ms）时才丢最旧数据，避免正常播放时被频繁切掉
+            g_read = (double)(g_write + inFrames - RING_FRAMES);
+            if (g_read < 0.0) g_read = 0.0;
+            if ((double)g_write - g_read < 2.0) {
+                g_primed = 0;
+            }
+        }
+        int64_t pos = g_write % RING_FRAMES;
+        int32_t first = RING_FRAMES - (int32_t)pos;
+        if (first > inFrames) first = inFrames;
+        memcpy(g_buf + (size_t)pos * FRAME_BYTES, src, (size_t)first * FRAME_BYTES);
+        if (inFrames > first) {
+            memcpy(g_buf, src + (size_t)first * FRAME_BYTES, (size_t)(inFrames - first) * FRAME_BYTES);
+        }
+        g_write += inFrames;
+        pthread_mutex_unlock(&g_lock);
     }
-    int64_t avail = g_write - g_read;
-    if (avail + inFrames > cap) {
-        // 满时丢最旧帧，保证实时性
-        g_read = g_write + inFrames - cap;
-    }
-    int64_t pos = g_write % cap;
-    int32_t first = cap - (int32_t)pos;
-    if (first > inFrames) first = inFrames;
-    memcpy(g_buf + (size_t)pos * FRAME_BYTES, bytes, (size_t)first * FRAME_BYTES);
-    if (inFrames > first) {
-        memcpy(g_buf, bytes + (size_t)first * FRAME_BYTES, (size_t)(inFrames - first) * FRAME_BYTES);
-    }
-    g_write += inFrames;
-    pthread_mutex_unlock(&g_lock);
+    // 必须传入 GetByteArrayElements 返回的原始指针，传偏移后的指针会触发 Scudo 崩溃
     (*env)->ReleaseByteArrayElements(env, data, bytes, JNI_ABORT);
+}
+
+JNIEXPORT void JNICALL Java_com_audiolink_app_NativeAudio_setPrefillMs(JNIEnv *env, jclass clazz, jint ms) {
+    (void)env; (void)clazz;
+    pthread_mutex_lock(&g_lock);
+    if (ms < 10) ms = 10;
+    if (ms > 120) ms = 120;
+    int32_t old = g_prefill_frames;
+    g_prefill_ms = ms;
+    g_prefill_frames = prefill_frames_for_ms(ms);
+    // 调大缓冲时重新攒预缓冲，避免立刻把旧水位吃空后又断音；调小则保持当前播放不打断
+    if (g_prefill_frames > old) {
+        g_primed = 0;
+    }
+    pthread_mutex_unlock(&g_lock);
 }
 
 JNIEXPORT void JNICALL Java_com_audiolink_app_NativeAudio_stop(JNIEnv *env, jclass clazz) {
@@ -148,19 +207,19 @@ JNIEXPORT void JNICALL Java_com_audiolink_app_NativeAudio_stop(JNIEnv *env, jcla
         AAudioStream_close(s);
     }
     pthread_mutex_lock(&g_lock);
-    g_ring_frames = MAX_RING_FRAMES;
-    g_read = 0;
     g_write = 0;
+    g_read = 0.0;
+    g_primed = 0;
+    g_prefill_frames = prefill_frames_for_ms(g_prefill_ms);
     pthread_mutex_unlock(&g_lock);
 }
 
 static int32_t ring_ms(void) {
     pthread_mutex_lock(&g_lock);
-    int64_t avail = g_write - g_read;
-    int32_t cap = g_ring_frames > 0 ? g_ring_frames : MAX_RING_FRAMES;
+    int64_t avail = (int64_t)((double)g_write - g_read);
     pthread_mutex_unlock(&g_lock);
     if (avail < 0) avail = 0;
-    if (avail > cap) avail = cap;
+    if (avail > RING_FRAMES) avail = RING_FRAMES;
     return (int32_t)(avail * 1000 / SAMPLE_RATE);
 }
 

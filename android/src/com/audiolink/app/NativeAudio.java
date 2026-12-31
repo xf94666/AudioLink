@@ -12,6 +12,9 @@ public final class NativeAudio {
     /** 返回 0 表示启动成功，负数表示 AAudio 错误码。 */
     public static native int start(int sampleRate, int channels, int capacityFrames, int callbackFrames);
 
+    /** 设置播放预缓冲目标（毫秒，10~120），用于低延迟/平衡/稳定缓冲模式；可播放中热切换。 */
+    public static native void setPrefillMs(int ms);
+
     public static native void write(byte[] pcm);
 
     public static native void stop();

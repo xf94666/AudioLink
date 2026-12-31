@@ -47,6 +47,11 @@ FRAME_MS = 20
 FRAMES_PER_CHUNK = SAMPLE_RATE * FRAME_MS // 1000          # 960
 BYTES_PER_CHUNK = FRAMES_PER_CHUNK * CHANNELS * 2         # 3840
 
+# 播放缓冲模式：low=低延迟(20ms) / balanced=平衡(50ms) / stable=稳定(100ms)
+# PCM 本身不压缩，这里调的是抖动缓冲深度：越大越不容易断音/发糊，但延迟也越高。
+AUDIO_BUFFER_PREFILL_MS = {"low": 20, "balanced": 50, "stable": 100}
+AUDIO_BUFFER_SINK_FRAMES = {"low": 2, "balanced": 5, "stable": 10}   # 上行按 10ms/帧
+
 # 最近动态（TUI 面板显示；--plain 模式下同时打印到终端）
 LOG_LINES: deque[tuple[float, str]] = deque(maxlen=300)
 PLAIN_MODE = False
@@ -177,6 +182,25 @@ def auto_mute_pc(app: web.Application) -> None:
         log("自动静音电脑失败：请手动点任务栏的静音按钮")
 
 
+def _apply_gain_np(data, np, gain: float):
+    """按增益缩放 float 音频帧（范围约 -1~1）。
+
+    gain<=1 线性衰减；gain>1 先放大，再用 0.9 以上软拐点限幅压到 1.0 以内，
+    避免硬削波产生刺耳破音，同时尽量保留响度提升。
+    """
+    if abs(gain - 1.0) <= 1e-3:
+        return data
+    if gain < 1.0:
+        return np.clip(data * gain, -1.0, 1.0)
+    out = data * gain
+    a = np.abs(out)
+    over = a > 0.9
+    if over.any():
+        lim = 0.9 + 0.1 * np.tanh((a[over] - 0.9) / 0.1)
+        out[over] = np.sign(out[over]) * lim
+    return np.clip(out, -1.0, 1.0)
+
+
 # --------------------------------------------------------------------------- #
 # 音频抓取：WASAPI loopback -> 20ms 一帧的 s16le PCM
 # --------------------------------------------------------------------------- #
@@ -186,11 +210,13 @@ class AudioPump:
     def __init__(self, loop: asyncio.AbstractEventLoop, frame_ms: int = 10) -> None:
         self.loop = loop
         self.frame_ms = frame_ms
-        self.queue: asyncio.Queue = asyncio.Queue(maxsize=1)
+        self.queue: asyncio.Queue = asyncio.Queue(maxsize=5)
         self.cap_ms = 0.0       # 电脑采集块平均耗时（ms）
         self.queue_ms = 0.0     # 采集完成到广播取出之间的平均排队（ms）
         self.clients: dict[web.WebSocketResponse, asyncio.Queue] = {}
         self.remotes: dict[web.WebSocketResponse, str] = {}
+        self.idens: dict[web.WebSocketResponse, str] = {}  # 手机设备 ID（USB 共用 127.0.0.1 时区分不同手机）
+        self.last_send: dict[web.WebSocketResponse, float] = {}
         self.device = ""
         self.error = ""
         self.frames = 0
@@ -199,6 +225,8 @@ class AudioPump:
         self._thread: threading.Thread | None = None
         self._fails = 0
         self._restart_pending = False
+        # 电脑→手机「发送音量」：0.0~2.0 倍，1.0 为原始音量（电脑端网页/接口可调）
+        self.volume = 1.0
 
     @property
     def active(self) -> bool:
@@ -232,13 +260,13 @@ class AudioPump:
             self.ensure_started()
 
     def set_frame_ms(self, ms: int) -> None:
-        ms = 5 if ms <= 7 else (10 if ms <= 15 else 20)
+        ms = 5 if ms <= 7 else 10
         if ms == self.frame_ms:
             return
         was_active = self.active
         self.frame_ms = ms
         try:
-            self.queue.maxsize = max(1, 10 // ms)
+            self.queue.maxsize = max(3, 50 // ms)
         except Exception:
             pass
         if was_active:
@@ -299,10 +327,18 @@ class AudioPump:
                             break
                         _t0 = time.perf_counter()
                         data = rec.record(numframes=frames)
+                        pcm = self._to_pcm(data, np, nbytes, self.volume)
+                        self._push(pcm)
+                        # 按真实时间节拍推送：soundcard 在系统静音/无音频时可能一次返回 40~50ms 的静音块，
+                        # 若直接连续推给手机，小缓冲会周期性欠载，听起来发糊、断续。
+                        # 每次循环凑满一个帧周期（已花在 record 上的时间算在内），把突发块摊平成 10ms 一帧。
+                        remain = ms / 1000.0 - (time.perf_counter() - _t0)
+                        if remain > 0:
+                            # Windows 上 Event.wait 的等待粒度约 15.6ms，会把 10ms 帧拖成 15.5ms；
+                            # time.sleep 在 Python 3.11+ 使用高精度定时器，实测约 10.4ms。
+                            time.sleep(min(remain, 0.05))
                         _dt = (time.perf_counter() - _t0) * 1000.0
                         self.cap_ms = _dt if self.cap_ms <= 0 else self.cap_ms * 0.85 + _dt * 0.15
-                        pcm = self._to_pcm(data, np, nbytes)
-                        self._push(pcm)
         except Exception as exc:  # 设备被占用/切换输出设备时会走到这里
             if not self._stop.is_set():
                 self.error = f"{type(exc).__name__}: {exc}"
@@ -323,7 +359,7 @@ class AudioPump:
                     pass
 
     @staticmethod
-    def _to_pcm(data, np, nbytes: int = BYTES_PER_CHUNK) -> bytes:
+    def _to_pcm(data, np, nbytes: int = BYTES_PER_CHUNK, gain: float = 1.0) -> bytes:
         if data is None or len(data) == 0:
             return b"\x00" * nbytes
         data = np.nan_to_num(np.asarray(data, dtype=np.float32))
@@ -333,6 +369,8 @@ class AudioPump:
             data = np.repeat(data, 2, axis=1)
         elif data.shape[1] > 2:
             data = data[:, :2]
+        if abs(gain - 1.0) > 1e-3:
+            data = _apply_gain_np(data, np, gain)
         pcm = (np.clip(data, -1.0, 1.0) * 32767).astype("<i2").tobytes()
         if len(pcm) < nbytes:
             pcm += b"\x00" * (nbytes - len(pcm))
@@ -383,7 +421,7 @@ async def broadcast_loop(app: web.Application, pump: AudioPump) -> None:
             udp_ips.add(ip)
             if sock is None:
                 continue
-            if selected and not _is_local(ip) and ip != selected:
+            if not _selected_matches(app, ip):
                 continue
             seq = int(info.get("seq", 0)) + 1
             if seq > 0xFFFFFFFF:
@@ -408,7 +446,7 @@ async def broadcast_loop(app: web.Application, pump: AudioPump) -> None:
         for ws, q in list(pump.clients.items()):
             remote = pump.remotes.get(ws, "")
             # 电脑端选了某台设备后，只给它（和本机页面）发音频
-            if selected and not _is_local(remote) and remote != selected:
+            if not _selected_matches(app, remote, pump.idens.get(ws, "")):
                 continue
             if remote in udp_ips:
                 continue   # 这台手机已改用 UDP 收音频
@@ -423,11 +461,12 @@ async def broadcast_loop(app: web.Application, pump: AudioPump) -> None:
                 pass
 
 
-async def ws_pump(ws: web.WebSocketResponse, q: asyncio.Queue) -> None:
+async def ws_pump(pump: "AudioPump", ws: web.WebSocketResponse, q: asyncio.Queue) -> None:
     try:
         while True:
             pcm = await q.get()
             await ws.send_bytes(pcm)
+            pump.last_send[ws] = time.time()
     except (asyncio.CancelledError, ConnectionResetError, RuntimeError):
         pass
 
@@ -443,7 +482,10 @@ class AudioSink:
 
     def __init__(self, device_hint: str = "") -> None:
         self.device_hint = device_hint or ""
-        self.queue: queue.Queue[bytes] = queue.Queue(maxsize=2)
+        self.queue: queue.Queue[bytes] = queue.Queue(maxsize=16)
+        # 抖动缓冲深度（帧数，每帧 10ms）：由音频缓冲模式决定，push 时按上限丢最旧帧，_play 攒够再出声
+        self.max_frames = 2
+        self.prefill_frames = 2
         self.device = ""
         self.error = ""
         self.frames = 0
@@ -456,20 +498,29 @@ class AudioSink:
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
+        # 手机→电脑「播放音量」：0.0~2.0 倍，1.0 为原始音量（电脑端网页/接口可调）
+        self.volume = 1.0
 
     @property
     def active(self) -> bool:
         return bool(self._thread and self._thread.is_alive())
 
+    def set_buffer_mode(self, mode: str) -> None:
+        mode = mode if mode in AUDIO_BUFFER_SINK_FRAMES else "low"
+        frames = AUDIO_BUFFER_SINK_FRAMES[mode]
+        self.max_frames = frames
+        self.prefill_frames = frames
+
     def push(self, pcm: bytes) -> None:
         self.last_ts = time.time()
         if not self.active:
             self.start()
-        if self.queue.full():
+        limit = max(1, int(self.max_frames))
+        while self.queue.qsize() >= limit:
             try:
                 self.queue.get_nowait()
             except queue.Empty:
-                pass
+                break
         try:
             self.queue.put_nowait(pcm)
         except queue.Full:
@@ -533,16 +584,30 @@ class AudioSink:
             play_frames = SAMPLE_RATE * 10 // 1000
             with speaker.player(samplerate=SAMPLE_RATE, channels=CHANNELS,
                                 blocksize=play_frames) as player:
+                primed = False
                 while not self._stop.is_set():
+                    if not primed:
+                        # 稳定/平衡模式先攒够预缓冲再出声，避免一来数据就播导致一遇到抖动就断音
+                        if self.queue.qsize() < max(1, int(self.prefill_frames)):
+                            if self.frames and time.time() - self.last_ts > 5:
+                                self.reason = "空闲 5 秒自动停止"
+                                break
+                            time.sleep(0.002)
+                            continue
+                        primed = True
                     try:
-                        pcm = self.queue.get(timeout=0.2)
+                        pcm = self.queue.get(timeout=0.05)
                     except queue.Empty:
+                        primed = False
                         # 手机端异常退出（没发关闭帧）时，5 秒后自动收摊，避免线程常驻
                         if self.frames and time.time() - self.last_ts > 5:
                             self.reason = "空闲 5 秒自动停止"
                             break
                         continue
                     arr = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
+                    g = self.volume
+                    if abs(g - 1.0) > 1e-3:
+                        arr = _apply_gain_np(arr, np, g)
                     step = play_frames * CHANNELS
                     if arr.size % step:
                         arr = np.pad(arr, (0, step - (arr.size % step)))
@@ -736,15 +801,34 @@ def vbcable_state(app: web.Application) -> dict:
 
 
 def prepare_vbcable(dest: Path) -> Path:
-    """下载官方 VB-Cable 安装包并解压，返回安装程序路径（不弹 UAC，方便测试）。"""
+    """优先复用应用目录下的本地官方安装包；缺失时才下载到同一目录并解压。
+
+    所有安装文件都放在应用目录（默认是 audiolink.py 所在目录）的 vbcable/ 下，
+    不再使用系统 TEMP 或其他临时目录。
+    """
     import urllib.request
     import zipfile
 
     dest.mkdir(parents=True, exist_ok=True)
+
+    def find_exe() -> Path | None:
+        for cand in ("VBCABLE_Setup_x64.exe", "VBCABLE_Setup.exe"):
+            exe = dest / cand
+            if exe.is_file() and exe.stat().st_size > 100_000:
+                return exe
+        return None
+
+    exe = find_exe()
+    if exe is not None:
+        return exe
+
     zpath = dest / "VBCABLE_Driver_Pack.zip"
-    req = urllib.request.Request(VBCABLE_URL, headers={"User-Agent": "AudioLink/1.0"})
-    with urllib.request.urlopen(req, timeout=60) as resp, zpath.open("wb") as fh:
-        shutil.copyfileobj(resp, fh)
+    if not (zpath.is_file() and zpath.stat().st_size > 100_000):
+        req = urllib.request.Request(VBCABLE_URL, headers={"User-Agent": "AudioLink/1.0"})
+        tmp = dest / "VBCABLE_Driver_Pack.zip.part"
+        with urllib.request.urlopen(req, timeout=60) as resp, tmp.open("wb") as fh:
+            shutil.copyfileobj(resp, fh)
+        os.replace(tmp, zpath)
     with zipfile.ZipFile(zpath) as zf:
         for name in zf.namelist():
             base = Path(name).name
@@ -752,10 +836,9 @@ def prepare_vbcable(dest: Path) -> Path:
                 continue
             with zf.open(name) as src, (dest / base).open("wb") as out:
                 shutil.copyfileobj(src, out)
-    for cand in ("VBCABLE_Setup_x64.exe", "VBCABLE_Setup.exe"):
-        exe = dest / cand
-        if exe.is_file():
-            return exe
+    exe = find_exe()
+    if exe is not None:
+        return exe
     raise RuntimeError("安装包里没找到 VBCABLE_Setup_x64.exe")
 
 
@@ -770,7 +853,7 @@ def _elevate_vbcable(exe: Path, args: str = "-i -h") -> None:
 def _install_vbcable_worker(app: web.Application, dest: Path) -> None:
     st = app["vbcable"]
     try:
-        st.update({"phase": "downloading", "msg": "正在下载官方 VB-Cable 安装包…", "ts": time.time()})
+        st.update({"phase": "downloading", "msg": "正在准备官方 VB-Cable 安装包（应用目录 vbcable/）…", "ts": time.time()})
         exe = prepare_vbcable(dest)
         st.update({"phase": "starting", "msg": "请在弹出的窗口点「是」允许安装…", "ts": time.time()})
         _elevate_vbcable(exe)
@@ -805,11 +888,11 @@ def start_vbcable_install(app: web.Application, base: Path) -> tuple[bool, str]:
         return False, "虚拟声卡已经装好"
     if _vbcable_driver_present():
         return False, "驱动已安装，重启电脑后生效"
-    dest = Path(os.environ.get("TEMP") or str(base)) / "audiolink-vbcable"
+    dest = base / "vbcable"
     st.update({"phase": "downloading", "msg": "正在准备安装…", "ts": time.time()})
     threading.Thread(target=_install_vbcable_worker, args=(app, dest), daemon=True,
                      name="audiolink-vbcable").start()
-    return True, "正在下载并打开安装程序，请在弹出的窗口点「是」"
+    return True, "正在准备安装程序，请在弹出的窗口点「是」"
 
 
 # --------------------------------------------------------------------------- #
@@ -869,17 +952,26 @@ async def api_state(request: web.Request) -> web.Response:
     phone_ring = int(pl.get("ring_ms", 0)) if phone_fresh else 0
     phone_hw = int(pl.get("hw_ms", 0)) if phone_fresh else 0
     pc_total = pump.cap_ms + pump.queue_ms
+    uplink_fresh = bool(request.app.get("uplinks")) and (time.time() - sink.last_ts <= 2.5)
+    uplink_active = bool(sink.active and uplink_fresh)
     return web.json_response(
         {
             "audio_active": pump.active,
             "device": pump.device,
             "error": pump.error,
-            "listeners": len(pump.clients),
+            "listeners": sum(
+                1 for ws in pump.clients
+                if _selected_matches(
+                    request.app,
+                    pump.remotes.get(ws, ""),
+                    pump.idens.get(ws, ""),
+                )
+            ),
             "inbox": str(request.app["inbox"]),
             "pc": di["pc"],
             "selected": di["selected"] or "",
             "selected_name": dev.get("name", ""),
-            "uplink_active": sink.active,
+            "uplink_active": uplink_active,
             "uplink_frames": sink.frames,
             "uplink_bytes": sink.bytes,
             "uplink_level": sink.level,
@@ -889,8 +981,12 @@ async def api_state(request: web.Request) -> web.Response:
             "uplink_stops": sink.stops,
             "uplink_reason": sink.reason,
             "pc_muted": request.app["vol"].get_mute(),
+            "uplink_volume": int(round(sink.volume * 100)),
+            "downlink_volume": int(round(pump.volume * 100)),
             "frame_ms": pump.frame_ms,
             "audio_mode": audio_mode_name(pump.frame_ms),
+            "audio_buffer": audio_buffer_name(request.app),
+            "audio_buffer_ms": AUDIO_BUFFER_PREFILL_MS[audio_buffer_name(request.app)],
             "pc_cap_ms": round(pump.cap_ms, 1),
             "pc_queue_ms": round(pump.queue_ms, 1),
             "pc_total_ms": round(pc_total, 1),
@@ -944,15 +1040,20 @@ async def api_client_latency(request: web.Request) -> web.Response:
         udp_port = 0
     if udp_port < 0 or udp_port > 65535:
         udp_port = 0
+    remote = request.remote or ""
+    if remote in ("127.0.0.1", "::1"):
+        # USB 反向只转发 TCP，手机上报的 UDP 端口在电脑本机回环上收不到。
+        # 这类连接必须继续走 WebSocket，否则手机端会跳过 WS 音频而完全没声音。
+        udp_port = 0
     if udp_port > 0:
         row = {"port": udp_port, "ts": time.time()}
-        old = (request.app.get("udp_clients") or {}).get(request.remote or "")
+        old = (request.app.get("udp_clients") or {}).get(remote)
         if old and old.get("port") == udp_port:
             row["seq"] = old.get("seq", 0)
             row["sent"] = old.get("sent", 0)
-        request.app.setdefault("udp_clients", {})[request.remote or ""] = row
+        request.app.setdefault("udp_clients", {})[remote] = row
     else:
-        request.app.get("udp_clients", {}).pop(request.remote or "", None)
+        request.app.get("udp_clients", {}).pop(remote, None)
     pump: AudioPump = request.app["pump"]
     pc_total = pump.cap_ms + pump.queue_ms
     return web.json_response({
@@ -964,6 +1065,7 @@ async def api_client_latency(request: web.Request) -> web.Response:
         "audio_mode": audio_mode_name(pump.frame_ms),
         "frame_ms": pump.frame_ms,
         "latency_view": request.app.get("latency_view", "total"),
+        "audio_buffer": audio_buffer_name(request.app),
     })
 
 
@@ -988,14 +1090,31 @@ LATENCY_VIEW_NAMES = {"total": "总时延", "device": "本机时延", "full": "�
 # 设备台账：手机端定时上报「我是谁、走哪条链路」，电脑端据此列出附近设备并选择
 def audio_mode_name(frame_ms: int) -> str:
     if frame_ms <= 7:
-        return "ultra"
-    if frame_ms <= 15:
-        return "low"
-    return "standard"
+        return "fast"
+    return "normal"
+
+
+def audio_buffer_name(app: web.Application) -> str:
+    mode = str(app.get("audio_buffer", "low")).strip().lower()
+    return mode if mode in AUDIO_BUFFER_PREFILL_MS else "low"
 
 
 def _dv(app: web.Application) -> dict:
     return app["devinfo"]
+
+
+def _selected_matches(app: web.Application, remote: str, did: str = "") -> bool:
+    """当前连接是否属于电脑端选中的设备（did 为空时兼容本机页面和旧版 App）。"""
+    di = _dv(app)
+    sel = di.get("selected")
+    if not sel:
+        return True
+    if did:
+        return sel == did
+    if _is_local(remote):
+        return True   # 本机网页监听，或没带 did 的旧版 USB App
+    dev = di.get("devices", {}).get(sel) or {}
+    return bool(dev) and dev.get("ip") == remote
 
 
 def _prune_devices(app: web.Application) -> None:
@@ -1011,8 +1130,18 @@ def _prune_devices(app: web.Application) -> None:
 
 async def _close_uplinks(app: web.Application, keep_remote: str | None) -> None:
     """选中的设备变了：把不再被选中的手机上行连接断开。"""
-    for ws, remote in list(app["uplinks"].items()):
-        if keep_remote is None or (not _is_local(remote) and remote != keep_remote):
+    for ws, info in list(app["uplinks"].items()):
+        if isinstance(info, dict):
+            remote, did = info.get("remote", ""), info.get("did", "")
+        else:
+            remote, did = info, ""
+        if keep_remote is None:
+            drop = True
+        elif did:
+            drop = did != keep_remote
+        else:
+            drop = not _is_local(remote) and remote != keep_remote
+        if drop:
             try:
                 await ws.close(code=1008, message=b"selected changed")
             except Exception:
@@ -1047,8 +1176,10 @@ async def api_hello(request: web.Request) -> web.Response:
     tip = request.app.get("usb_tether", "")
     if tip and not link.startswith("USB") and ip.rsplit(".", 1)[0] == tip.rsplit(".", 1)[0]:
         link = "USB"   # USB 网络共享网段：电脑侧统一认作 USB 链路
-    did = ip or name   # 用 IP 作主键，改名不会产生重复条目
     app = request.app
+    # 多台手机通过 USB（adb reverse）连进来时来源 IP 都是 127.0.0.1，必须用 App 的随机设备 ID 当主键
+    dev_id = str(data.get("did") or "").strip()[:64]
+    did = dev_id or ip or name
     di = _dv(app)
     _prune_devices(app)
     is_new = did not in di["devices"]
@@ -1060,7 +1191,6 @@ async def api_hello(request: web.Request) -> web.Response:
     if is_new:
         log(f"设备上线: {name} · {link or '网络'} · {ip}")
     # 配对：App 会带一个本机随机设备 ID；第一次连上来先在电脑端点「允许」，之后记进配对历史
-    dev_id = str(data.get("did") or "").strip()[:64]
     pair = app["pair"]
     paired = True
     pair_pending = False
@@ -1083,8 +1213,8 @@ async def api_hello(request: web.Request) -> web.Response:
     sel = di["selected"]
     if sel is None:
         di["selected"] = did   # 第一个出现的设备自动选中，省掉一步操作
-    elif sel != did and di["devices"].get(sel, {}).get("name", "") == name:
-        # 同一台手机换了链路（USB <-> WiFi）：选中状态自动跟随，避免误判“未选中”
+    elif sel != did and not dev_id and di["devices"].get(sel, {}).get("name", "") == name:
+        # 旧版 App 没有 did：同一台手机换了链路（USB <-> WiFi）时，选中状态按名称自动跟随
         di["selected"] = did
     if not _is_local(ip):
         auto_mute_pc(app)
@@ -1096,6 +1226,7 @@ async def api_hello(request: web.Request) -> web.Response:
             "target": di["devices"].get(di["selected"], {}).get("name", ""),
             "audio_mode": audio_mode_name(app["pump"].frame_ms),
             "frame_ms": app["pump"].frame_ms,
+            "audio_buffer": audio_buffer_name(app),
             "latency_view": app.get("latency_view", "total"),
             "paired": paired,
             "pair_pending": pair_pending,
@@ -1171,27 +1302,81 @@ async def api_select(request: web.Request) -> web.Response:
 
 
 async def api_mode(request: web.Request) -> web.Response:
-    """切换电脑端音频模式：ultra=5ms 极低延迟，low=10ms 低延迟，standard=20ms 标准。"""
+    """切换电脑端音频模式：fast=极速模式（5ms/帧），normal=普通模式（10ms/帧）。"""
     try:
         data = await request.json()
     except Exception:
         data = {}
     mode = str(data.get("mode", "")).strip().lower()
-    if mode in ("ultra", "5", "5ms", "extreme", "min"):
+    if mode in ("fast", "ultra", "5", "5ms", "extreme", "min", "极速"):
         ms = 5
-    elif mode in ("low", "10", "10ms", "lowlat"):
+    elif mode in ("normal", "low", "standard", "std", "10", "10ms", "20", "20ms", "lowlat", "普通"):
+        # standard/20ms 为旧版客户端兼容，现在统一并入普通模式（10ms）
         ms = 10
-    elif mode in ("standard", "std", "20", "20ms"):
-        ms = 20
     else:
-        return web.json_response({"ok": False, "error": "mode 必须是 ultra、low 或 standard"}, status=400)
+        return web.json_response({"ok": False, "error": "mode 必须是 normal 或 fast"}, status=400)
     pump: AudioPump = request.app["pump"]
     pump.set_frame_ms(ms)
     _dv(app := request.app)["audio_mode"] = audio_mode_name(ms)
-    _names = {5: "极低延迟 5ms", 10: "低延迟 10ms", 20: "标准 20ms"}
+    _names = {5: "极速模式（5ms）", 10: "普通模式（10ms）"}
     log(f"电脑端音频模式切换: {_names[ms]}（{ms}ms/帧）")
     return web.json_response({"ok": True, "frame_ms": pump.frame_ms,
                               "audio_mode": audio_mode_name(pump.frame_ms)})
+
+
+async def api_audio_buffer(request: web.Request) -> web.Response:
+    """切换播放缓冲/稳定性模式：low=低延迟(20ms)、balanced=平衡(50ms)、stable=稳定(100ms)。"""
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    raw = str(data.get("mode", "")).strip().lower()
+    aliases = {
+        "low": "low", "latency": "low", "lowlat": "low", "fast": "low", "低延迟": "low",
+        "balanced": "balanced", "balance": "balanced", "mid": "balanced", "平衡": "balanced",
+        "stable": "stable", "high": "stable", "quality": "stable", "稳定": "stable",
+    }
+    mode = aliases.get(raw)
+    if mode is None:
+        return web.json_response(
+            {"ok": False, "error": "mode 必须是 low、balanced 或 stable"}, status=400)
+    request.app["audio_buffer"] = mode
+    request.app["sink"].set_buffer_mode(mode)
+    ms = AUDIO_BUFFER_PREFILL_MS[mode]
+    names = {"low": "低延迟（20ms）", "balanced": "平衡（50ms）", "stable": "稳定（100ms）"}
+    log(f"播放缓冲模式切换: {names[mode]}")
+    return web.json_response({"ok": True, "audio_buffer": mode, "prefill_ms": ms})
+
+
+async def api_volume(request: web.Request) -> web.Response:
+    """电脑端两路独立音量（百分比 0~400，100 为原始音量，最高 +12dB）。
+
+    downlink = 电脑→手机 的发送音量（缩放电脑采集到的声音）
+    uplink   = 手机→电脑 的播放音量（缩放手机推上来的声音）
+    """
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    app = request.app
+    pump: AudioPump = app["pump"]
+    sink: AudioSink = app["sink"]
+
+    def _pct(v) -> int:
+        return max(0, min(400, int(round(float(v)))))
+
+    try:
+        if "downlink" in data:
+            pump.volume = _pct(data["downlink"]) / 100.0
+        if "uplink" in data:
+            sink.volume = _pct(data["uplink"]) / 100.0
+    except (TypeError, ValueError):
+        return web.json_response({"ok": False, "error": "uplink/downlink 必须是 0~400 的数字"}, status=400)
+    return web.json_response({
+        "ok": True,
+        "downlink": int(round(pump.volume * 100)),
+        "uplink": int(round(sink.volume * 100)),
+    })
 
 
 async def api_pc_name(request: web.Request) -> web.Response:
@@ -1299,23 +1484,49 @@ async def download(request: web.Request) -> web.StreamResponse:
 async def ws_audio(request: web.Request) -> web.WebSocketResponse:
     pump: AudioPump = request.app["pump"]
     remote = request.remote or ""
-    ws = web.WebSocketResponse(heartbeat=20)
+    did = request.query.get("did", "").strip()[:64]
+    ws = web.WebSocketResponse(heartbeat=None)
     await ws.prepare(request)
 
-    q: asyncio.Queue = asyncio.Queue(maxsize=1)
+    q: asyncio.Queue = asyncio.Queue(maxsize=8)
     pump.clients[ws] = q
     pump.remotes[ws] = remote
+    pump.idens[ws] = did
+    pump.last_send[ws] = time.time()
     pump.ensure_started()
     if not _is_local(remote):
         auto_mute_pc(request.app)
-    start_note = "本机页面" if _is_local(remote) else remote
+    start_note = "本机页面" if _is_local(remote) and not did else (did or remote)
     log(f"开始收听电脑声音: {start_note}")
-    sender = asyncio.create_task(ws_pump(ws, q))
+    sender = asyncio.create_task(ws_pump(pump, ws, q))
+
+    async def _downlink_keepalive() -> None:
+        """没音频帧可发时也每秒 ping：既保活手机端连接，也能在几秒内发现掉线的手机/网页。"""
+        try:
+            while not ws.closed:
+                await asyncio.sleep(1.0)
+                if ws.closed:
+                    break
+                if time.time() - pump.last_send.get(ws, 0) < 0.9:
+                    continue
+                try:
+                    await asyncio.wait_for(ws.ping(), timeout=3.0)
+                except Exception:
+                    try:
+                        await ws.close()
+                    except Exception:
+                        pass
+                    break
+        except Exception:
+            pass
+
+    keepalive = asyncio.create_task(_downlink_keepalive())
     try:
         async for msg in ws:
             if msg.type == WSMsgType.ERROR:
                 break
     finally:
+        keepalive.cancel()
         sender.cancel()
         try:
             await sender
@@ -1323,6 +1534,8 @@ async def ws_audio(request: web.Request) -> web.WebSocketResponse:
             pass
         pump.clients.pop(ws, None)
         pump.remotes.pop(ws, None)
+        pump.idens.pop(ws, None)
+        pump.last_send.pop(ws, None)
         log(f"停止收听: {remote}")
         if not pump.clients:
             pump.stop()
@@ -1337,17 +1550,41 @@ async def ws_uplink(request: web.Request) -> web.WebSocketResponse:
     app = request.app
     sink: AudioSink = app["sink"]
     remote = request.remote or ""
+    did = request.query.get("did", "").strip()[:64]
     di = _dv(app)
     _prune_devices(app)
-    selected = di["selected"]
-    if selected and not _is_local(remote) and remote != selected:
+    if not _selected_matches(app, remote, did):
+        selected = di["selected"]
         target = di["devices"].get(selected, {}).get("name", selected)
-        log(f"拒绝上行音频: {remote}（当前选中 {target}）")
+        log(f"拒绝上行音频: {did or remote}（当前选中 {target}）")
         raise web.HTTPForbidden(text="电脑端未选中这台设备")
-    ws = web.WebSocketResponse(heartbeat=10, max_msg_size=1 << 20)
+    # 上行是单向通道，服务端平时没有数据要发；手机端读超时 3 秒，超过 3 秒收不到任何字节
+    # 就会误判断线重连。注意 aiohttp 的 heartbeat 在收到客户端数据时会不断重置，而这条通道
+    # 每 10ms 都有音频进来，所以光设 heartbeat 永远不会真的发 ping，必须自己定时发。
+    ws = web.WebSocketResponse(heartbeat=None, max_msg_size=1 << 20)
     await ws.prepare(request)
-    app["uplinks"][ws] = remote
-    log(f"手机音频 → 电脑: {remote} 连入")
+
+    async def _uplink_keepalive() -> None:
+        try:
+            while not ws.closed:
+                await asyncio.sleep(1.0)
+                if ws.closed:
+                    break
+                try:
+                    await asyncio.wait_for(ws.ping(), timeout=3.0)
+                except Exception:
+                    # 手机已掉线/不再回 pong：主动合上，让电脑端状态立刻变为未播放
+                    try:
+                        await ws.close()
+                    except Exception:
+                        pass
+                    break
+        except Exception:
+            pass
+
+    keepalive = asyncio.create_task(_uplink_keepalive())
+    app["uplinks"][ws] = {"remote": remote, "did": did}
+    log(f"手机音频 → 电脑: {did or remote} 连入")
     try:
         async for msg in ws:
             if msg.type == WSMsgType.BINARY:
@@ -1355,6 +1592,7 @@ async def ws_uplink(request: web.Request) -> web.WebSocketResponse:
             elif msg.type == WSMsgType.ERROR:
                 break
     finally:
+        keepalive.cancel()
         app["uplinks"].pop(ws, None)
         log(f"手机音频 → 电脑: {remote} 断开 code={ws.close_code}")
         sink.stop()   # 连接断了就收摊；再来数据会自动重启
@@ -1595,15 +1833,27 @@ textarea:focus{border-color:var(--acc)}
       <button class="primary" id="abtn">▶ 开始收听</button>
     </div>
     <div class="row" style="margin-top:14px">
-      <span class="mono" style="flex:none">音量</span>
+      <span class="mono" style="flex:none">本页音量</span>
       <input type="range" id="vol" min="0" max="100" value="80">
     </div>
+    <div class="row" style="margin-top:8px">
+      <span class="mono" style="flex:none">发送音量</span>
+      <input type="range" id="dvol" min="-40" max="12.1" step="0.1" value="0">
+      <span class="mono" id="dvolv" style="flex:none;width:56px;text-align:right">0 dB</span>
+    </div>
+    <div class="note" style="margin-top:4px">按 dB 均匀调节：0 dB 为原始音量，+6 dB ≈ 200%，最高约 +12 dB ≈ 400%；往左衰减，最低为静音。</div>
     <div class="row" style="margin-top:10px;gap:8px">
       <span class="mono" style="flex:none">音频模式</span>
-      <button class="modebtn on" data-mode="low" id="m_low">低延迟 10ms</button>
-      <button class="modebtn" data-mode="standard" id="m_std">标准 20ms</button>
-      <button class="modebtn" data-mode="ultra" id="m_ultra">极低 5ms</button>
+      <button class="modebtn on" data-mode="normal" id="m_normal">普通模式</button>
+      <button class="modebtn" data-mode="fast" id="m_fast">极速模式</button>
     </div>
+    <div class="row" style="margin-top:8px;gap:8px">
+      <span class="mono" style="flex:none">播放缓冲</span>
+      <button class="modebtn bufbtn on" data-buf="low">低延迟</button>
+      <button class="modebtn bufbtn" data-buf="balanced">平衡</button>
+      <button class="modebtn bufbtn" data-buf="stable">稳定</button>
+    </div>
+    <div class="note" style="margin-top:4px">PCM 不压缩，缓冲越大越不容易断音/发糊，但延迟会增加（低延迟 20ms / 平衡 50ms / 稳定 100ms）。</div>
     <div class="row" style="margin-top:8px;gap:8px">
       <span class="mono" style="flex:none">延迟显示</span>
       <button class="lvbtn modebtn on" data-lv="total">总时延</button>
@@ -1619,7 +1869,13 @@ textarea:focus{border-color:var(--acc)}
       <span class="status"><span class="dot" id="udot"></span><span id="ustat">未开始</span></span>
       <span class="mono" id="uinfo"></span>
     </div>
-    <div class="note" style="margin-top:10px">在手机 App 里点「让电脑听手机」并允许投音，手机正在播放的声音就会从这台电脑的扬声器出来。</div>
+    <div class="note" style="margin-top:10px">在手机 App 里点「发送」并允许投音，手机正在播放的声音就会从这台电脑的扬声器出来。</div>
+    <div class="row" style="margin-top:12px">
+      <span class="mono" style="flex:none">电脑播放音量</span>
+      <input type="range" id="uvol" min="-40" max="12.1" step="0.1" value="0">
+      <span class="mono" id="uvolv" style="flex:none;width:56px;text-align:right">0 dB</span>
+    </div>
+    <div class="note" style="margin-top:6px">按 dB 均匀调节：0 dB 为原始音量，+6 dB ≈ 200%，最高约 +12 dB ≈ 400%；往左衰减，最低为静音。</div>
   </div>
 </div>
 
@@ -1866,6 +2122,50 @@ function teardown(msg) {
 
 $('#abtn').onclick = () => { if (ctx) teardown('未开始'); else startAudio(); };
 $('#vol').oninput = e => { if (gain) gain.gain.value = e.target.value / 100; };
+/* 电脑端两路独立音量：uplink=手机→电脑（电脑播放），downlink=电脑→手机（发送）
+   滑条按 dB 均匀调节，接口仍用 0~400 的线性增益百分比（100=0dB，400≈+12dB）。 */
+function dbToPct(db) {
+  if (db <= -39.99) return 0;
+  const pct = Math.round(Math.pow(10, db / 20) * 100);
+  return Math.max(0, Math.min(400, pct));
+}
+function pctToDb(pct) {
+  if (pct == null || pct <= 0) return -40;
+  return Math.min(12.1, Math.max(-40, 20 * Math.log10(pct / 100)));
+}
+function fmtDb(db) {
+  if (db <= -39.95) return '静音';
+  if (Math.abs(db) < 0.05) return '0 dB';
+  return (db > 0 ? '+' : '') + db.toFixed(1) + ' dB';
+}
+function bindServerVol(id, labId, key) {
+  const el = $('#' + id), lab = $('#' + labId);
+  let timer = 0;
+  el.oninput = () => {
+    const db = parseFloat(el.value);
+    lab.textContent = fmtDb(db);
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      fetch('/api/volume', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ [key]: dbToPct(db) })
+      }).catch(() => {});
+    }, 80);
+  };
+}
+bindServerVol('uvol', 'uvolv', 'uplink');
+bindServerVol('dvol', 'dvolv', 'downlink');
+document.querySelectorAll('.bufbtn').forEach(b => {
+  b.onclick = async () => {
+    try {
+      const r = await fetch('/api/audio_buffer', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode: b.dataset.buf })
+      });
+      if (r.ok) document.querySelectorAll('.bufbtn').forEach(x => x.classList.toggle('on', x === b));
+    } catch (e) {}
+  };
+});
 document.querySelectorAll('.lvbtn').forEach(b => {
   b.onclick = async () => {
     try {
@@ -1878,7 +2178,7 @@ document.querySelectorAll('.lvbtn').forEach(b => {
   };
 });
 document.querySelectorAll('.modebtn').forEach(b => {
-  if (b.classList.contains('lvbtn')) return;
+  if (b.classList.contains('lvbtn') || b.classList.contains('bufbtn')) return;
   b.onclick = async () => {
     try {
       await fetch('/api/mode', {
@@ -2021,20 +2321,39 @@ $('#vinstall').onclick = async () => {
 };
 
 /* ---------------- 手机音频 -> 电脑 ---------------- */
+let uplinkWasOn = false, uplinkLostUntil = 0;
 setInterval(async () => {
   try {
     const d = await (await fetch('/api/state', { cache: 'no-store' })).json();
     updateVoice(d);
-    const curMode = d.audio_mode || (d.frame_ms === 5 ? 'ultra' : (d.frame_ms === 20 ? 'standard' : 'low'));
-    document.querySelectorAll('.modebtn:not(.lvbtn)').forEach(b => b.classList.toggle('on', b.dataset.mode === curMode));
+    const curMode = d.audio_mode === 'fast' || d.audio_mode === 'ultra' || d.frame_ms === 5 ? 'fast' : 'normal';
+    document.querySelectorAll('.modebtn:not(.lvbtn):not(.bufbtn)').forEach(b => b.classList.toggle('on', b.dataset.mode === curMode));
+    document.querySelectorAll('.bufbtn').forEach(b => b.classList.toggle('on', b.dataset.buf === (d.audio_buffer || 'low')));
     const on = !!d.uplink_active;
-    $('#udot').className = 'dot' + (on ? ' on' : (d.uplink_error ? ' warn' : ''));
-    $('#ustat').textContent = on ? '正在播放' : (d.uplink_error ? '电脑音频异常' : '未开始');
+    if (on) {
+      uplinkWasOn = true;
+    } else if (uplinkWasOn) {
+      uplinkWasOn = false;
+      uplinkLostUntil = Date.now() + 6000;
+    }
+    const lost = !on && Date.now() < uplinkLostUntil;
+    $('#udot').className = 'dot' + (on ? ' on' : ((lost || d.uplink_error) ? ' warn' : ''));
+    $('#ustat').textContent = on ? '正在播放' : (lost ? '手机已断开' : (d.uplink_error ? '电脑音频异常' : '未开始'));
     if (on) {
       $('#uinfo').textContent = '帧 ' + d.uplink_frames + ' · ' + Math.round(d.uplink_bytes / 1024) +
         ' KB · 电平 ' + d.uplink_level + '%';
     } else {
-      $('#uinfo').textContent = d.uplink_error || '';
+      $('#uinfo').textContent = lost ? '连接已断开，手机重新发送后会自动恢复' : (d.uplink_error || '');
+    }
+    if (document.activeElement !== $('#uvol') && d.uplink_volume != null) {
+      const db = pctToDb(d.uplink_volume);
+      $('#uvol').value = db;
+      $('#uvolv').textContent = fmtDb(db);
+    }
+    if (document.activeElement !== $('#dvol') && d.downlink_volume != null) {
+      const db = pctToDb(d.downlink_volume);
+      $('#dvol').value = db;
+      $('#dvolv').textContent = fmtDb(db);
     }
     if (!ctx) {
       document.querySelectorAll('.lvbtn').forEach(b => b.classList.toggle('on', b.dataset.lv === (d.latency_view || 'total')));
@@ -2519,9 +2838,9 @@ class Tui:
         elif ch in ("f", "F"):
             pump: AudioPump = self.app["pump"]
             cur = pump.frame_ms
-            nxt = 20 if cur <= 7 else (5 if cur <= 15 else 10)
+            nxt = 10 if cur <= 7 else 5
             pump.set_frame_ms(nxt)
-            mode_txt = {5: "极低延迟 5ms", 10: "低延迟 10ms", 20: "标准 20ms"}[pump.frame_ms]
+            mode_txt = {5: "极速模式（5ms）", 10: "普通模式（10ms）"}[pump.frame_ms]
             log(f"电脑端音频模式: {mode_txt}")
         elif "1" <= ch <= "9":
             idx = int(ch) - 1
@@ -2555,7 +2874,7 @@ class Tui:
         self._dev_ids = [d["id"] for d in devices]
         port = app.get("port", 8765)
         target = di["devices"].get(selected, {}).get("name") or "手机"
-        mode_name = {5: "极低延迟 5ms", 10: "低延迟 10ms", 20: "标准 20ms"}.get(pump.frame_ms, f"{pump.frame_ms}ms")
+        mode_name = {5: "极速模式（5ms）", 10: "普通模式（10ms）"}.get(pump.frame_ms, f"{pump.frame_ms}ms")
         pl = app.get("phone_latency") or {}
         view = app.get("latency_view", "total")
         if view not in LATENCY_VIEW_NAMES:
@@ -2621,10 +2940,9 @@ class Tui:
 
         # 发送 / 接收 总览
         listeners = 0
-        for remote in pump.remotes.values():
-            if selected and not _is_local(remote) and remote != selected:
-                continue
-            listeners += 1
+        for ws, remote in pump.remotes.items():
+            if _selected_matches(app, remote, pump.idens.get(ws, "")):
+                listeners += 1
         add(f"  {C_BOLD}发送{C_RESET}  {C_DIM}电脑声音 → 手机{C_RESET}")
         if pump.error:
             add(f"    {C_ERR}● 异常{C_RESET}  {C_DIM}{pump.error}{C_RESET}")
@@ -2698,6 +3016,242 @@ class Tui:
         return lines
 
 
+def _http_json(port: int, path: str, payload: dict | None = None, timeout: float = 1.5):
+    """本机已有 AudioLink 实例的简易 HTTP 客户端。"""
+    import urllib.request
+
+    data = None
+    headers = {}
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except Exception:
+        return None
+
+
+class RemoteTui:
+    """已有 AudioLink 在运行时，用当前终端显示它的 CLI 面板，并通过 HTTP 控制同一个实例。"""
+
+    def __init__(self, port: int) -> None:
+        self.port = port
+        self.keys = _KeyReader()
+        self.state: dict = {}
+        self.dev: dict = {}
+        self.alive = True
+        self.msg = ""
+        self._dev_ids: list[str] = []
+
+    async def _get(self, path: str):
+        return await asyncio.to_thread(_http_json, self.port, path)
+
+    async def _post(self, path: str, payload: dict):
+        return await asyncio.to_thread(_http_json, self.port, path, payload)
+
+    async def run(self) -> None:
+        _enable_vt()
+        sys.stdout.write("\x1b[?1049h\x1b[2J\x1b[?25l")
+        sys.stdout.flush()
+        try:
+            last_draw = 0.0
+            while self.alive:
+                await self._handle_key(self.keys.read())
+                now = time.time()
+                if now - last_draw > 0.35:
+                    st = await self._get("/api/state")
+                    if st is None:
+                        self.msg = "已有 AudioLink 实例已退出，请重新启动"
+                        self.alive = False
+                        break
+                    self.state = st
+                    d = await self._get("/api/devices")
+                    if d is not None:
+                        self.dev = d
+                    self._draw()
+                    last_draw = now
+                await asyncio.sleep(0.06)
+        finally:
+            self.keys.close()
+            sys.stdout.write("\x1b[?25h\x1b[?1049l")
+            sys.stdout.flush()
+        if self.msg:
+            print(self.msg, flush=True)
+
+    async def _handle_key(self, ch: str) -> None:
+        if not ch:
+            return
+        if ch in ("q", "Q", "\x03"):
+            self.alive = False
+            return
+        if ch == "o":
+            import webbrowser
+
+            webbrowser.open(f"http://127.0.0.1:{self.port}")
+            return
+        if ch in ("f", "F"):
+            cur = int(self.state.get("frame_ms", 10) or 10)
+            nxt = "normal" if cur <= 7 else "fast"
+            await self._post("/api/mode", {"mode": nxt})
+        elif ch in ("d", "D"):
+            cur = self.state.get("latency_view", "total")
+            nxt = {"total": "device", "device": "full", "full": "total"}.get(cur, "total")
+            await self._post("/api/latency_view", {"view": nxt})
+        elif ch in ("i", "I"):
+            if not self.state.get("voice_ready"):
+                r = await self._post("/api/install_vbcable", {})
+                if r:
+                    self.msg = str(r.get("msg", ""))
+            else:
+                self.msg = "虚拟声卡已经就绪"
+        elif ch in ("y", "Y", "n", "N"):
+            pend = self.dev.get("pending") or []
+            if pend:
+                await self._post("/api/pair", {"act": "approve" if ch in ("y", "Y") else "deny",
+                                                "id": pend[0]["id"]})
+        elif "1" <= ch <= "9":
+            idx = int(ch) - 1
+            if 0 <= idx < len(self._dev_ids):
+                await self._post("/api/select", {"id": self._dev_ids[idx]})
+        st = await self._get("/api/state")
+        if st is not None:
+            self.state = st
+        d = await self._get("/api/devices")
+        if d is not None:
+            self.dev = d
+
+    def _draw(self) -> None:
+        try:
+            size = shutil.get_terminal_size((100, 34))
+        except Exception:
+            return
+        lines = self._frame(size.columns, size.lines)
+        out = "\x1b[H" + "\n".join(line + "\x1b[K" for line in lines) + "\x1b[J"
+        try:
+            sys.stdout.write(out)
+            sys.stdout.flush()
+        except Exception:
+            pass
+
+    def _frame(self, width: int, height: int) -> list[str]:
+        st, dv = self.state, self.dev
+        now = time.time()
+        w = max(44, min(width - 2, 94))
+        devices = dv.get("devices") or []
+        selected = dv.get("selected") or st.get("selected") or ""
+        self._dev_ids = [str(x.get("id", "")) for x in devices]
+        pc = st.get("pc") or dv.get("pc") or "AudioLink"
+        am = str(st.get("audio_mode") or "")
+        mode_name = {"fast": "极速模式（5ms）", "ultra": "极速模式（5ms）",
+                     "normal": "普通模式（10ms）", "low": "普通模式（10ms）",
+                     "standard": "普通模式（10ms）"}.get(am)
+        if not mode_name:
+            mode_name = "极速模式（5ms）" if int(st.get("frame_ms", 10) or 10) <= 7 else "普通模式（10ms）"
+        view = st.get("latency_view", "total")
+        pc_total = float(st.get("pc_total_ms", 0) or 0)
+        phone_ms = int(st.get("phone_latency_ms", 0) or 0)
+        full_ms = float(st.get("full_total_ms", 0) or 0)
+        if view == "device":
+            latency_txt = f"{pc_total:.1f}ms"
+        elif phone_ms > 0:
+            latency_txt = f"{full_ms:.0f}ms"
+        else:
+            latency_txt = "等待手机上报"
+        lines: list[str] = []
+
+        def add(x: str = "") -> None:
+            lines.append(x)
+
+        add(f"{C_ACC}{C_BOLD}  ● AudioLink{C_RESET}  {C_BOLD}{pc}{C_RESET}"
+            f" {C_DIM}· 已有实例 · 端口 {self.port}{C_RESET}")
+        add(f"{C_DIM}  {'─' * w}{C_RESET}")
+        muted = st.get("pc_muted")
+        if muted is True:
+            out_txt = f"{C_WARN}● 静音{C_RESET}"
+        elif muted is False:
+            out_txt = f"{C_OK}○ 正常{C_RESET}"
+        else:
+            out_txt = f"{C_DIM}○ 未知{C_RESET}"
+        tip = st.get("usb_tether") or ""
+        link_txt = f"USB共享 {tip}" if tip else f"HTTP {self.port}"
+        add(f"  {C_DIM}输出{C_RESET} {out_txt}   {C_DIM}链路 {link_txt}{C_RESET}")
+        add()
+
+        add(f"  {C_BOLD}设备{C_RESET}  {C_DIM}{len(devices)} 台 · 数字键切换{C_RESET}")
+        if not devices:
+            add(f"    {C_DIM}等待设备…{C_RESET}")
+        for i, d in enumerate(devices[:5]):
+            on = str(d.get("id", "")) == selected
+            mark = f"{C_OK}●{C_RESET}" if on else f"{C_DIM}○{C_RESET}"
+            age = int(d.get("age", 0) or 0)
+            tag = f" {C_ACC}{C_BOLD}[当前]{C_RESET}" if on else ""
+            add(f"   {mark} {C_BOLD}{i + 1}{C_RESET}  {str(d.get('name', ''))[:16]:<16} "
+                f"{C_DIM}{str(d.get('link', '')):<4} {str(d.get('ip', '')):<15} {age:>2}s 前{C_RESET}{tag}")
+        if len(devices) > 5:
+            add(f"    {C_DIM}… 还有 {len(devices) - 5} 台{C_RESET}")
+        for p in (dv.get("pending") or [])[:2]:
+            add(f"  {C_WARN}配对申请{C_RESET} {str(p.get('name', ''))[:14]} {C_DIM}{p.get('ip', '')}{C_RESET}"
+                f"  {C_ACC}[y]{C_RESET}允许 {C_ACC}[n]{C_RESET}拒绝")
+        add()
+
+        target = st.get("selected_name") or "手机"
+        add(f"  {C_BOLD}发送{C_RESET}  {C_DIM}电脑声音 → 手机{C_RESET}")
+        if st.get("error"):
+            add(f"    {C_ERR}● 异常{C_RESET}  {C_DIM}{st['error']}{C_RESET}")
+        elif st.get("audio_active"):
+            fans = f" · {st.get('listeners', 0)} 台" if st.get("listeners") else ""
+            add(f"    {C_OK}● 正在发送{C_RESET}  电脑声音 → {C_BOLD}{target}{C_RESET}"
+                f" {C_DIM}· 时延 {latency_txt}{fans}{C_RESET}")
+        else:
+            add(f"    {C_DIM}○ 未发送（手机点「接收」后开始）{C_RESET}")
+        add(f"  {C_BOLD}接收{C_RESET}  {C_DIM}手机声音 → 电脑{C_RESET}")
+        if st.get("uplink_error"):
+            add(f"    {C_ERR}● 异常{C_RESET}  {C_DIM}{st['uplink_error']}{C_RESET}")
+        elif st.get("uplink_active"):
+            add(f"    {C_OK}● 正在接收{C_RESET}  手机声音 ← {C_BOLD}{target}{C_RESET}")
+        else:
+            add(f"    {C_DIM}○ 未接收（手机点「发送」后开始）{C_RESET}")
+        add(f"  {C_DIM}模式 {mode_name} · 48kHz 立体声{C_RESET}")
+        if view == "device":
+            add(f"  {C_DIM}延迟 本机（电脑）采集 {st.get('pc_cap_ms', 0)}ms + 服务器排队 "
+                f"{st.get('pc_queue_ms', 0)}ms = {pc_total:.1f}ms{C_RESET}")
+        elif view == "full":
+            if phone_ms > 0:
+                add(f"  {C_DIM}延迟 电脑采集 {st.get('pc_cap_ms', 0)}ms · 服务器排队 {st.get('pc_queue_ms', 0)}ms · "
+                    f"手机环形 {st.get('phone_ring_ms', 0)}ms + 系统 {st.get('phone_hw_ms', 0)}ms = 合计 {full_ms:.0f}ms{C_RESET}")
+            else:
+                add(f"  {C_DIM}延迟 电脑采集 {st.get('pc_cap_ms', 0)}ms · 服务器排队 {st.get('pc_queue_ms', 0)}ms · "
+                    f"手机等待上报{C_RESET}")
+        elif phone_ms > 0:
+            add(f"  {C_DIM}延迟 总时延 {full_ms:.0f}ms{C_RESET}")
+        else:
+            add(f"  {C_DIM}延迟 总时延 —（等待手机上报）{C_RESET}")
+        if st.get("voice_pressed"):
+            add(f"  {C_OK}● 语音输入中{C_RESET}  手机麦克风 → 虚拟声卡 · {C_DIM}{st.get('voice_hotkey', '')} 已按下{C_RESET}")
+        elif st.get("voice_error"):
+            add(f"  {C_WARN}○ 语音输入不可用{C_RESET}  {C_DIM}{st['voice_error']}{C_RESET}")
+        else:
+            ready = bool(st.get("voice_ready"))
+            v_txt = "就绪" if ready else f"未找到 {st.get('voice_device_hint', 'CABLE Input')}"
+            vb_msg = (st.get("vbcable") or {}).get("msg") or ""
+            if not ready and not vb_msg:
+                vb_msg = "按 i 一键安装"
+            tail = f" · {vb_msg}" if (not ready and vb_msg) else ""
+            add(f"  {C_DIM}语音输入 手机按住说话 → {st.get('voice_hotkey', '')} · 虚拟声卡 {v_txt}{tail}{C_RESET}")
+        add()
+
+        side = [f"{C_DIM}  {'─' * w}{C_RESET}"]
+        if self.msg:
+            side.append(f"  {C_ACC}{_clip_plain(self.msg, max(12, w - 2))}{C_RESET}")
+        side.append(f"  {C_ACC}[1-9]{C_RESET}设备 {C_ACC}[f]{C_RESET}模式 {C_ACC}[d]{C_RESET}时延 "
+                    f"{C_ACC}[i]{C_RESET}装声卡 {C_ACC}[y/n]{C_RESET}配对 {C_ACC}[o]{C_RESET}网页 {C_ACC}[q]{C_RESET}退出")
+        lines = lines[: max(0, height - len(side) - 1)]
+        lines.extend(side)
+        return lines
+
+
 def probe_audiolink(port: int) -> bool:
     """检查本机该端口上是否已经有 AudioLink 在运行。"""
     import urllib.request
@@ -2714,19 +3268,14 @@ def probe_audiolink(port: int) -> bool:
         return False
 
 
-def open_existing_instance(port: int) -> bool:
-    """已有 AudioLink 运行时直接打开它的网页并返回 True。"""
+async def open_existing_instance(port: int, use_tui: bool) -> bool:
+    """已有 AudioLink 运行时：默认用当前终端打开它的 CLI 面板，而不是网页。"""
     if not probe_audiolink(port):
         return False
-    url = f"http://127.0.0.1:{port}"
-    print(f"检测到 AudioLink 已在运行（{url}），已直接打开已有实例的网页。", flush=True)
-    if os.environ.get("AUDIOLINK_NO_BROWSER") != "1":
-        try:
-            import webbrowser
-
-            webbrowser.open(url)
-        except Exception:
-            pass
+    if use_tui:
+        await RemoteTui(port).run()
+    else:
+        print(f"检测到 AudioLink 已在运行（端口 {port}），当前为普通输出模式，未打开终端面板。", flush=True)
     return True
 
 
@@ -2755,7 +3304,8 @@ DISCOVERY_PORT = 8766   # App 固定向 8766 广播发现包
 
 async def run(args: argparse.Namespace) -> None:
     global PLAIN_MODE
-    if open_existing_instance(args.port):
+    use_tui = (sys.stdout.isatty() or args.tui) and not args.plain
+    if await open_existing_instance(args.port, use_tui):
         return
     if not tcp_port_free(args.bind, args.port):
         new_port = pick_free_port(args.bind, args.port + 1)
@@ -2797,6 +3347,8 @@ async def run(args: argparse.Namespace) -> None:
     app["port"] = args.port
     app["phone_latency"] = {}
     app["latency_view"] = "total"
+    app["audio_buffer"] = "low"
+    sink.set_buffer_mode("low")
     app["start_ts"] = time.time()
     app["lan_ips"] = lan_ips()
     app["usb_tether"] = tether_ip()
@@ -2815,7 +3367,7 @@ async def run(args: argparse.Namespace) -> None:
     app["automute"] = {"enabled": not args.no_automute, "done": False}
     app["devinfo"] = {
         "devices": {},
-        "audio_mode": "low",
+        "audio_mode": "normal",
         "seq": 0,
         "selected": None,
         "pc": (getattr(args, "name", "") or socket.gethostname())[:40],
@@ -2828,6 +3380,8 @@ async def run(args: argparse.Namespace) -> None:
     app.router.add_post("/api/pair", api_pair)
     app.router.add_post("/api/install_vbcable", api_install_vbcable)
     app.router.add_post("/api/mode", api_mode)
+    app.router.add_post("/api/audio_buffer", api_audio_buffer)
+    app.router.add_post("/api/volume", api_volume)
     app.router.add_post("/api/client_latency", api_client_latency)
     app.router.add_post("/api/latency_view", api_latency_view)
     app.router.add_post("/api/pcname", api_pc_name)
@@ -2887,7 +3441,7 @@ async def run(args: argparse.Namespace) -> None:
 
     adb_status = "已跳过（--no-adb）" if args.no_adb else setup_adb_reverse(args.port)
     app["adb"]["status"] = adb_status
-    use_tui = (sys.stdout.isatty() or args.tui) and not args.plain
+    use_tui = use_tui and not args.plain
     PLAIN_MODE = not use_tui
     if not use_tui:
         print_banner(args.port, inbox, outbox, adb_status, disc_port)

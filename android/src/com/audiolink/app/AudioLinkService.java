@@ -37,15 +37,39 @@ public class AudioLinkService extends Service {
     public static final String ACTION_STOP = "com.audiolink.app.STOP";
     public static final String EXTRA_HOST = "host";
     public static final String EXTRA_PORT = "port";
+    public static final String EXTRA_DID = "did";
 
     private static final int SAMPLE_RATE = 48000;
     private static final int CHUNK_BYTES = 1920; // 10ms 立体声 16bit
     private static final String CHANNEL_ID = "audiolink_playback";
     private static final int NOTIFY_ID = 1001;
 
+    /** 播放缓冲模式：low=低延迟(20ms)，balanced=平衡(50ms)，stable=稳定(100ms)。 */
+    public static volatile String bufferMode = "low";
+
+    public static int prefillMsFor(String mode) {
+        if ("stable".equals(mode)) return 100;
+        if ("balanced".equals(mode)) return 50;
+        return 20;
+    }
+
+    /** 热切换预缓冲深度：接收中也能立刻生效，下一次写入即按新目标攒缓冲。 */
+    public static void setBufferMode(String mode) {
+        String m = ("stable".equals(mode) || "balanced".equals(mode)) ? mode : "low";
+        bufferMode = m;
+        try {
+            NativeAudio.setPrefillMs(prefillMsFor(m));
+        } catch (Throwable ignored) {
+        }
+    }
+
     /** 供界面轮询的运行状态。 */
     public static volatile boolean active = false;
     public static volatile boolean running = false;
+    /** 只有当 WebSocket 连接真正建立并正在接收音频时才为 true；断线重连期间为 false，界面据此明确显示「已断开」。 */
+    public static volatile boolean connected = false;
+    /** 每次从「已连接」掉到「已断开」加一，界面据此弹出一次明确提示（避免重试期间反复刷屏）。 */
+    public static volatile long dropCount = 0;
     public static volatile String status = "未连接";
     public static volatile long frames = 0;
     public static volatile long bytes = 0;
@@ -57,8 +81,10 @@ public class AudioLinkService extends Service {
     /** 电脑端采集 + 队列耗时（由服务端在时延上报响应中返回）。 */
     public static volatile int pcTotalMs = 0;
     /** 电脑端当前音频模式与延迟显示模式（便于手机端设置页同步显示）。 */
-    public static volatile String serverAudioMode = "low";
+    public static volatile String serverAudioMode = "normal";
     public static volatile String serverDelayView = "total";
+    /** 接收音量（电脑→手机）软件增益：0.0~4.0，1.0 为原始音量。与发送音量相互独立。 */
+    public static volatile float volume = 1.0f;
 
     private WsClient ws;
     private AudioTrack track;
@@ -74,6 +100,7 @@ public class AudioLinkService extends Service {
     private WifiManager.WifiLock wifiLock;
     private volatile String host = "127.0.0.1";
     private volatile int port = 8765;
+    private volatile String deviceId = "";
 
     @Override
     public IBinder onBind(Intent intent) {
@@ -92,13 +119,19 @@ public class AudioLinkService extends Service {
 
         String newHost = intent.getStringExtra(EXTRA_HOST);
         int newPort = intent.getIntExtra(EXTRA_PORT, port);
+        String newDid = intent.getStringExtra(EXTRA_DID);
         boolean targetChanged = newHost != null && (!newHost.equals(host) || newPort != port);
         if (newHost != null) {
             host = newHost;
         }
         port = newPort;
+        if (newDid != null) {
+            deviceId = newDid;
+        }
 
         startForeground(NOTIFY_ID, buildNotification("正在连接 " + host + ":" + port));
+        // 进程被系统重启时静态字段会回到 1.0，这里从设置里恢复上次调好的接收音量
+        volume = getSharedPreferences("audiolink", MODE_PRIVATE).getInt("vol_recv", 100) / 100f;
         active = true;
         acquireLocks();
         startStreaming();
@@ -117,6 +150,7 @@ public class AudioLinkService extends Service {
             return;
         }
         stopped = false;
+        connected = false;
         frames = 0;
         bytes = 0;
         level = 0;
@@ -131,18 +165,28 @@ public class AudioLinkService extends Service {
 
     private void streamLoop() {
         while (!stopped) {
+            WsClient w = null;
             try {
                 status = "连接中 " + host + ":" + port;
-                ws = new WsClient(host, port, "/ws/audio");
-                ws.connect(6000);
+                String wsPath = "/ws/audio";
+                if (!deviceId.isEmpty()) {
+                    wsPath += "?did=" + deviceId;
+                }
+                w = new WsClient(host, port, wsPath);
+                ws = w;
+                w.connect(6000);
+                if (stopped) {
+                    break;
+                }
                 createTrack();
                 startUdpIfEnabled();
-                status = "正在播放";
                 running = true;
+                connected = true;
+                status = "正在播放";
                 startReporter();
                 notifyText("正在播放 " + host + ":" + port);
 
-                ws.loop(new WsClient.Listener() {
+                w.loop(new WsClient.Listener() {
                     @Override
                     public void onOpen() {
                     }
@@ -157,23 +201,36 @@ public class AudioLinkService extends Service {
 
                     @Override
                     public void onClosed(String reason) {
-                        status = "断开: " + reason;
+                        status = "连接已断开";
                     }
                 });
                 if (!stopped) {
-                    // 连接被服务端或网络断开：立刻停止播放，避免界面卡在“正在播放”
-                    status = "连接已断开";
-                    active = false;
-                    stopped = true;
+                    // 连接被服务端或网络断开：立刻停止播放并进入自动重连；active 保持 true 表示用户仍开着接收
+                    status = "连接已断开 · 正在重连…";
+                    notifyText("连接已断开，正在重连…");
                 }
             } catch (Exception e) {
-                status = "连接失败: " + e.getMessage();
+                status = stopped ? "已停止" : "连接失败: " + e.getMessage();
             } finally {
                 running = false;
+                if (connected) {
+                    connected = false;
+                    dropCount++;
+                }
                 releaseTrack();
-                if (ws != null) {
-                    ws.close();
+                Thread rt = reporter;
+                reporter = null;
+                if (rt != null) {
+                    rt.interrupt();
+                }
+                if (w != null) {
+                    w.close();
+                }
+                if (ws == w) {
                     ws = null;
+                }
+                if (!stopped) {
+                    status = "连接已断开 · 正在重连…";
                 }
             }
             if (!stopped) {
@@ -184,14 +241,43 @@ public class AudioLinkService extends Service {
                 }
             }
         }
+        connected = false;
         status = "已停止";
         active = false;
         stopForegroundCompat();
         stopSelf();
     }
 
+    /** 按接收音量增益原地缩放一帧 PCM（16bit 小端）：<=100% 线性衰减；>100% 用 0.9 以上软拐点限幅，避免硬削波破音。 */
+    private static void applyGain(byte[] pcm) {
+        float g = volume;
+        if (Math.abs(g - 1.0f) < 0.005f) {
+            return;
+        }
+        for (int i = 0; i + 1 < pcm.length; i += 2) {
+            int v = (short) ((pcm[i] & 0xff) | (pcm[i + 1] << 8));
+            float x = v * g / 32768f;
+            if (g > 1.0f) {
+                float a = Math.abs(x);
+                if (a > 0.9f) {
+                    a = 0.9f + 0.1f * (float) Math.tanh((a - 0.9f) / 0.1f);
+                    x = x < 0 ? -a : a;
+                }
+            }
+            int s = Math.round(x * 32767f);
+            if (s > 32767) {
+                s = 32767;
+            } else if (s < -32768) {
+                s = -32768;
+            }
+            pcm[i] = (byte) (s & 0xff);
+            pcm[i + 1] = (byte) ((s >> 8) & 0xff);
+        }
+    }
+
     /** 把一帧 PCM（WS 或 UDP 收到）写进播放器。 */
     private void handlePcm(byte[] pcm) {
+        applyGain(pcm);
         if (useNative) {
             try {
                 NativeAudio.write(pcm);
@@ -226,6 +312,10 @@ public class AudioLinkService extends Service {
     /** 设置里开了「UDP 音频」时，开一个临时 UDP 端口收音频帧（4 字节序号 + PCM）。 */
     private void startUdpIfEnabled() {
         stopUdp();
+        if (host.equals("127.0.0.1") || host.equalsIgnoreCase("localhost")) {
+            // adb reverse 只转发 TCP，USB 连接不能走 UDP 音频，否则会没有声音
+            return;
+        }
         boolean enabled = getSharedPreferences("audiolink", MODE_PRIVATE).getBoolean("udp_audio", false);
         if (!enabled) {
             return;
@@ -355,6 +445,7 @@ public class AudioLinkService extends Service {
     private void createTrack() {
         releaseTrack();
         try {
+            NativeAudio.setPrefillMs(prefillMsFor(bufferMode));
             if (NativeAudio.start(SAMPLE_RATE, 2, 240, 120) == 0) {
                 useNative = true;
                 return;
@@ -364,7 +455,8 @@ public class AudioLinkService extends Service {
         useNative = false;
         int min = AudioTrack.getMinBufferSize(SAMPLE_RATE,
                 AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT);
-        int size = Math.max(min, CHUNK_BYTES * 2); // 目标 20ms 超低延迟缓冲（不低于系统下限）
+        // 低延迟 20ms / 平衡 50ms / 稳定 100ms（不低于系统下限）
+        int size = Math.max(min, SAMPLE_RATE * 4 * prefillMsFor(bufferMode) / 1000);
         AudioTrack.Builder b = new AudioTrack.Builder()
                 .setAudioAttributes(new AudioAttributes.Builder()
                         .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -494,6 +586,7 @@ public class AudioLinkService extends Service {
         stopped = true;
         active = false;
         running = false;
+        connected = false;
         if (ws != null) {
             ws.close();
             ws = null;
@@ -556,6 +649,7 @@ public class AudioLinkService extends Service {
     public void onDestroy() {
         stopped = true;
         running = false;
+        connected = false;
         if (ws != null) {
             ws.close();
             ws = null;
