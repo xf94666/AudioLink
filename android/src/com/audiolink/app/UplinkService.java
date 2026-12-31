@@ -36,6 +36,7 @@ public class UplinkService extends Service {
     public static final String ACTION_STOP = "com.audiolink.app.UP_STOP";
     public static final String EXTRA_HOST = "host";
     public static final String EXTRA_PORT = "port";
+    public static final String EXTRA_DID = "did";
     public static final String EXTRA_CODE = "code";
     public static final String EXTRA_DATA = "data";
 
@@ -46,13 +47,20 @@ public class UplinkService extends Service {
 
     /** 供界面轮询的状态。 */
     public static volatile boolean active = false;
+    /** 只有上行 WebSocket 真正连上才为 true；断线重连期间为 false，界面据此明确显示「已断开」。 */
+    public static volatile boolean connected = false;
+    /** 每次从「已连接」掉到「已断开」加一，界面据此弹出一次明确提示。 */
+    public static volatile long dropCount = 0;
     public static volatile String status = "未开始";
     public static volatile long frames = 0;
     public static volatile long bytes = 0;
     public static volatile int level = 0;
+    /** 发送音量（手机→电脑）软件增益：0.0~4.0，1.0 为原始音量。与接收音量相互独立。 */
+    public static volatile float volume = 1.0f;
 
     private volatile String host = "127.0.0.1";
     private volatile int port = 8765;
+    private volatile String deviceId = "";
     private volatile boolean stopped = true;
     private volatile boolean linkDown = false;
 
@@ -87,6 +95,10 @@ public class UplinkService extends Service {
             host = h;
         }
         port = intent.getIntExtra(EXTRA_PORT, port);
+        String newDid = intent.getStringExtra(EXTRA_DID);
+        if (newDid != null) {
+            deviceId = newDid;
+        }
 
         if (Build.VERSION.SDK_INT < 29) {
             status = "需要 Android 10 及以上";
@@ -129,6 +141,8 @@ public class UplinkService extends Service {
         }
 
         active = true;
+        // 进程被系统重启时静态字段会回到 1.0，这里从设置里恢复上次调好的发送音量
+        volume = getSharedPreferences("audiolink", MODE_PRIVATE).getInt("vol_send", 100) / 100f;
         startStreaming();
         return START_STICKY;
     }
@@ -139,6 +153,7 @@ public class UplinkService extends Service {
         }
         stopped = false;
         linkDown = false;
+        connected = false;
         frames = 0;
         bytes = 0;
         level = 0;
@@ -153,27 +168,38 @@ public class UplinkService extends Service {
             try {
                 linkDown = false;
                 status = "连接中 " + host + ":" + port;
-                w = new WsClient(host, port, "/ws/uplink");
+                String wsPath = "/ws/uplink";
+                if (!deviceId.isEmpty()) {
+                    wsPath += "?did=" + deviceId;
+                }
+                // 上行是单向通道：服务端平时只有心跳（约 2 秒一次），不会有音频发回来。
+                // 读超时只作死链兜底，不能再用接收端那套 3 秒，否则正常连接也会被误判断开。
+                w = new WsClient(host, port, wsPath, 30000);
                 w.connect(6000);
                 ws = w;
+                connected = true;
                 log("已连接 " + host + ":" + port);
                 startReader(w);
                 createRecorder();
                 log("录音已启动");
                 status = "正在发送手机声音";
                 notifyText("已连上 " + host + ":" + port);
+                AudioRecord rec = recorder;
                 while (!stopped && !linkDown) {
                     int n;
                     try {
-                        n = recorder.read(buf, 0, buf.length);
+                        n = rec.read(buf, 0, buf.length);
                     } catch (Exception e) {
-                        if (!stopped) {
+                        if (!stopped && !linkDown) {
                             status = "录音中断: " + e.getMessage();
                             log("录音中断 " + e);
                         }
                         break;
                     }
                     if (n < 0) {
+                        if (linkDown) {
+                            break;   // 读线程已判定断线并释放了录音设备，这里安静退出去重连
+                        }
                         status = "录音失败 " + n;
                         log("录音失败 code=" + n);
                         break;
@@ -181,6 +207,7 @@ public class UplinkService extends Service {
                     if (n == 0) {
                         continue;
                     }
+                    applyGain(buf, n);
                     frames++;
                     bytes += n;
                     if ((frames & 15) == 0) {
@@ -200,6 +227,10 @@ public class UplinkService extends Service {
                 log("连接/投音失败 " + e);
             } finally {
                 releaseRecorder();
+                if (connected) {
+                    connected = false;
+                    dropCount++;
+                }
                 ws = null;
                 if (w != null) {
                     w.close();
@@ -217,7 +248,7 @@ public class UplinkService extends Service {
         cleanup();
     }
 
-    /** 服务端每 10 秒发一次 ping，这里必须持续读，否则连接会被判死。 */
+    /** 服务端约每 2 秒发一次 ping，这里持续读并回 pong 保持连接；读线程退出即视为断线。 */
     private void startReader(final WsClient w) {
         Thread t = new Thread(() -> w.loop(new WsClient.Listener() {
             @Override
@@ -235,6 +266,9 @@ public class UplinkService extends Service {
                 }
                 log("读取线程结束: " + reason);
                 linkDown = true;   // 只断链路，服务继续重连
+                // 手机没在放声音时，录音读取会一直阻塞收不到数据，主循环无法回到 while 条件检查 linkDown。
+                // 这里主动释放录音设备把它打断，立刻进入重连。
+                releaseRecorder();
             }
         }), "audiolink-uplink-read");
         t.setDaemon(true);
@@ -269,7 +303,7 @@ public class UplinkService extends Service {
         recorder = r;
     }
 
-    private void releaseRecorder() {
+    private synchronized void releaseRecorder() {
         AudioRecord r = recorder;
         recorder = null;
         if (r != null) {
@@ -281,6 +315,33 @@ public class UplinkService extends Service {
                 r.release();
             } catch (Exception ignored) {
             }
+        }
+    }
+
+    /** 按发送音量增益原地缩放 PCM（16bit 小端）：<=100% 线性衰减；>100% 用 0.9 以上软拐点限幅，避免硬削波破音。 */
+    private static void applyGain(byte[] pcm, int len) {
+        float g = volume;
+        if (Math.abs(g - 1.0f) < 0.005f) {
+            return;
+        }
+        for (int i = 0; i + 1 < len; i += 2) {
+            int v = (short) ((pcm[i] & 0xff) | (pcm[i + 1] << 8));
+            float x = v * g / 32768f;
+            if (g > 1.0f) {
+                float a = Math.abs(x);
+                if (a > 0.9f) {
+                    a = 0.9f + 0.1f * (float) Math.tanh((a - 0.9f) / 0.1f);
+                    x = x < 0 ? -a : a;
+                }
+            }
+            int s = Math.round(x * 32767f);
+            if (s > 32767) {
+                s = 32767;
+            } else if (s < -32768) {
+                s = -32768;
+            }
+            pcm[i] = (byte) (s & 0xff);
+            pcm[i + 1] = (byte) ((s >> 8) & 0xff);
         }
     }
 
@@ -301,6 +362,7 @@ public class UplinkService extends Service {
     private void cleanup() {
         stopped = true;
         active = false;
+        connected = false;
         releaseRecorder();
         MediaProjection p = projection;
         projection = null;
@@ -318,6 +380,7 @@ public class UplinkService extends Service {
     private void shutdown() {
         stopped = true;
         active = false;
+        connected = false;
         if (ws != null) {
             ws.close();
             ws = null;
@@ -433,6 +496,7 @@ public class UplinkService extends Service {
     public void onDestroy() {
         stopped = true;
         active = false;
+        connected = false;
         if (ws != null) {
             ws.close();
             ws = null;

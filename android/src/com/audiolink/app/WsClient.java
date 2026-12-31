@@ -28,6 +28,7 @@ public class WsClient {
     private final String host;
     private final int port;
     private final String path;
+    private final int readTimeoutMs;
     private final SecureRandom rnd = new SecureRandom();
 
     private Socket socket;
@@ -36,16 +37,25 @@ public class WsClient {
     private volatile boolean closed = false;
 
     public WsClient(String host, int port, String path) {
+        this(host, port, path, 3000);
+    }
+
+    /**
+     * @param readTimeoutMs 读超时。接收端 3 秒收不到数据即可判死；上行是单向通道，
+     *                      服务端只有稀疏心跳，必须给足余量，否则会把正常连接误判成断开。
+     */
+    public WsClient(String host, int port, String path, int readTimeoutMs) {
         this.host = host;
         this.port = port;
         this.path = path;
+        this.readTimeoutMs = readTimeoutMs;
     }
 
     public void connect(int connectTimeoutMs) throws IOException {
         Socket s = new Socket();
         s.setTcpNoDelay(true);
         s.connect(new InetSocketAddress(host, port), connectTimeoutMs);
-        s.setSoTimeout(3000);
+        s.setSoTimeout(readTimeoutMs);
         socket = s;
         in = s.getInputStream();
         out = s.getOutputStream();

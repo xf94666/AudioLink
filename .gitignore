@@ -23,3 +23,6 @@ native/build/
 
 # 配对历史（运行期生成）
 paired_devices.json
+
+# 虚拟声卡安装包/驱动文件（放在应用目录内，二进制不入库）
+vbcable/

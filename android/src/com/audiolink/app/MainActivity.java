@@ -12,6 +12,7 @@ import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
+import android.media.projection.MediaProjectionConfig;
 import android.media.projection.MediaProjectionManager;
 import android.net.Uri;
 import android.os.Build;
@@ -32,6 +33,7 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
+import android.widget.SeekBar;
 import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -85,7 +87,16 @@ public class MainActivity extends Activity {
     private String themeMode = "auto";
     private boolean autoReconnect = true;
     private boolean udpAudio = false;
+    private int volSend = 100;   // 发送音量（手机→电脑）线性增益百分比，0~400
+    private int volRecv = 100;   // 接收音量（电脑→手机）线性增益百分比，0~400
+    private String bufferMode = "low";   // 播放缓冲：low 低延迟 / balanced 平衡 / stable 稳定
+    private long lastBufferSetAt = 0;
     private boolean manualDisconnect = false;
+    private boolean reconnecting = false;   // 连接掉线后正在自动重连：界面持续显示「连接已断开」
+    private long seenAudioDrops = 0;
+    private long seenUplinkDrops = 0;
+    private boolean audioDropNotified = false;
+    private boolean uplinkDropNotified = false;
     private long lastModeSetAt = 0;
     private long lastDelaySetAt = 0;
 
@@ -112,8 +123,11 @@ public class MainActivity extends Activity {
     private boolean night;
     private int cBg, cCard, cText, cDim, cAccent, cLine, cSoft, cOk, cWarn, cDanger, cOnAccent;
 
-    private TextView tvChip, tvHero, tvSub, tvStats, tvUp, tvHint, tvFiles, tvDev;
-    private TextView tvThemeVal, tvDelayVal, tvAudioModeVal, tvAudioModeSetVal, tvAudioDelayVal, tvScanStat, fabPerm;
+    private TextView tvChip, tvHero, tvSub, tvStats, tvUp, tvSendVol, tvRecvVol, tvHint, tvFiles, tvDev;
+    private TextView tvThemeVal, tvDelayVal, tvAudioModeVal, tvAudioModeSetVal, tvAudioBufferVal, tvAudioBufferSetVal, tvAudioDelayVal, tvScanStat;
+    private LinearLayout ovBar, audioStateBox;
+    private ImageView ovIcon;
+    private TextView tvOvTitle, tvOvSub, tvOvChip, tvOvRecv, tvOvSend, tvAudioState;
     private Button btnMain, btnFix, btnSend, btnUplink, btnVoice;
     private TextView tvVoice;
     private boolean paired = true;
@@ -179,8 +193,16 @@ public class MainActivity extends Activity {
         }
         autoReconnect = getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean("autoreconnect", true);
         udpAudio = getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean("udp_audio", false);
+        volSend = getSharedPreferences(PREFS, MODE_PRIVATE).getInt("vol_send", 100);
+        volRecv = getSharedPreferences(PREFS, MODE_PRIVATE).getInt("vol_recv", 100);
+        if (volSend < 0 || volSend > 400) volSend = 100;
+        if (volRecv < 0 || volRecv > 400) volRecv = 100;
+        bufferMode = getSharedPreferences(PREFS, MODE_PRIVATE).getString("audio_buffer", "low");
+        if (!"balanced".equals(bufferMode) && !"stable".equals(bufferMode)) bufferMode = "low";
+        UplinkService.volume = volSend / 100f;
+        AudioLinkService.volume = volRecv / 100f;
+        AudioLinkService.setBufferMode(bufferMode);
         setContentView(buildUi());
-        askNotificationPermission();
         refreshStatus();
     }
 
@@ -204,13 +226,6 @@ public class MainActivity extends Activity {
     protected void onPause() {
         polling = false;
         super.onPause();
-    }
-
-    private void askNotificationPermission() {
-        if (Build.VERSION.SDK_INT >= 33
-                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQ_NOTIFY);
-        }
     }
 
     // ------------------------------------------------------------------ 配色
@@ -415,6 +430,9 @@ public class MainActivity extends Activity {
         tblp.gravity = Gravity.CENTER_HORIZONTAL;
         column.addView(tabBar, tblp);
 
+        // 全局连接总览（音频/消息/设置页顶部固定显示；连接页用大主卡，不重复）
+        buildOverviewBar(column, contentW);
+
         String[] tabIcons = {"connect", "audio", "chat", "settings"};
         String[] tabNames = {"连接", "音频", "消息", "设置"};
         tabs = new ImageView[4];
@@ -464,30 +482,160 @@ public class MainActivity extends Activity {
             contentHost.addView(p);
         }
 
-        fabPerm = new TextView(this);
-        fabPerm.setText("权限");
-        fabPerm.setContentDescription("权限助手");
-        fabPerm.setTextColor(Color.WHITE);
-        fabPerm.setTextSize(11.5f);
-        fabPerm.setTypeface(medium());
-        fabPerm.setGravity(Gravity.CENTER);
-        fabPerm.setBackground(accentGradient(22));
-        fabPerm.setElevation(dp(5));
-        fabPerm.setPadding(dp(17), 0, dp(17), 0);
-        FrameLayout.LayoutParams fabLp = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, dp(42));
-        fabLp.gravity = Gravity.BOTTOM | Gravity.END;
-        fabLp.rightMargin = dp(18);
-        fabLp.bottomMargin = dp(18);
-        rootFrame.addView(fabPerm, fabLp);
-        fabPerm.setOnClickListener(v -> showPermissionDialog());
-
         tab = getSharedPreferences(PREFS, MODE_PRIVATE).getInt("tab", 0);
         if (tab < 0 || tab > 3) {
             tab = 0;
         }
         switchTab(tab);
         return rootFrame;
+    }
+
+    private TextView overviewPill() {
+        TextView t = new TextView(this);
+        t.setTextSize(10.5f);
+        t.setTypeface(medium());
+        t.setGravity(Gravity.CENTER);
+        t.setIncludeFontPadding(false);
+        t.setSingleLine(true);
+        t.setPadding(dp(6), dp(7), dp(6), dp(7));
+        return t;
+    }
+
+    private void buildOverviewBar(LinearLayout parent, int contentW) {
+        ovBar = new LinearLayout(this);
+        ovBar.setOrientation(LinearLayout.VERTICAL);
+        ovBar.setBackground(shapeStroke(cCard, cLine, 18));
+        ovBar.setPadding(dp(13), dp(11), dp(13), dp(11));
+        ovBar.setElevation(dp(1));
+        ovBar.setClickable(true);
+        ovBar.setFocusable(true);
+        ovBar.setOnClickListener(v -> {
+            if (tab != 0) switchTab(0);
+        });
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                contentW, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.gravity = Gravity.CENTER_HORIZONTAL;
+        lp.topMargin = dp(10);
+        parent.addView(ovBar, lp);
+
+        LinearLayout top = new LinearLayout(this);
+        top.setOrientation(LinearLayout.HORIZONTAL);
+        top.setGravity(Gravity.CENTER_VERTICAL);
+        ovBar.addView(top);
+
+        ovIcon = iconView("pc", cDim, 36, 22);
+        ovIcon.setBackground(shape(tint(cDim, 0.12f), 11));
+        top.addView(ovIcon, new LinearLayout.LayoutParams(dp(36), dp(36)));
+
+        LinearLayout texts = new LinearLayout(this);
+        texts.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        tlp.leftMargin = dp(10);
+        top.addView(texts, tlp);
+
+        tvOvTitle = new TextView(this);
+        tvOvTitle.setText("未连接电脑");
+        tvOvTitle.setTextColor(cText);
+        tvOvTitle.setTextSize(14.5f);
+        tvOvTitle.setTypeface(medium());
+        tvOvTitle.setIncludeFontPadding(false);
+        tvOvTitle.setSingleLine(true);
+        texts.addView(tvOvTitle);
+
+        tvOvSub = new TextView(this);
+        tvOvSub.setText("点这里前往「连接」页选择电脑");
+        tvOvSub.setTextColor(cDim);
+        tvOvSub.setTextSize(10.5f);
+        tvOvSub.setIncludeFontPadding(false);
+        tvOvSub.setPadding(0, dp(3), 0, 0);
+        tvOvSub.setSingleLine(true);
+        texts.addView(tvOvSub);
+
+        tvOvChip = new TextView(this);
+        tvOvChip.setText("未连接");
+        tvOvChip.setTextSize(10);
+        tvOvChip.setTypeface(medium());
+        tvOvChip.setPadding(dp(9), dp(4), dp(9), dp(4));
+        top.addView(tvOvChip);
+
+        LinearLayout pills = new LinearLayout(this);
+        pills.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        plp.topMargin = dp(8);
+        ovBar.addView(pills, plp);
+
+        tvOvRecv = overviewPill();
+        tvOvSend = overviewPill();
+        pills.addView(tvOvRecv, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        LinearLayout.LayoutParams p2 = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        p2.leftMargin = dp(8);
+        pills.addView(tvOvSend, p2);
+    }
+
+    private String deviceLabel() {
+        if (host == null) return "";
+        return (pcName == null || pcName.isEmpty() ? "" : pcName + " · ") + host + ":" + port;
+    }
+
+    private void styleOverviewPill(TextView t, String text, int color, boolean on) {
+        if (t == null) return;
+        t.setText(text);
+        t.setTextColor(on ? color : cDim);
+        t.setBackground(shape(tint(on ? color : cDim, on ? 0.14f : 0.08f), 10));
+    }
+
+    /** 刷新页面顶部的全局连接总览：连接对象 + 接收/发送两条链路状态。 */
+    private void updateOverviewBar(boolean active, boolean audioConn, boolean upOn, boolean upConn) {
+        if (ovBar == null) return;
+        boolean degraded = host != null && !reconnecting && !connecting
+                && ((active && !audioConn) || (upOn && !upConn));
+        int color;
+        final String title, sub, chip;
+        if (reconnecting) {
+            color = cWarn;
+            title = "连接已断开 · 正在重连…";
+            sub = "电脑端恢复后会自动重新连接";
+            chip = "已断开";
+        } else if (connecting || host == null) {
+            color = connecting ? cWarn : cDanger;
+            title = connecting ? "正在搜索电脑…" : "未连接电脑";
+            sub = connecting ? "正在查找同一网络 / USB 上的电脑" : "点这里前往「连接」页选择电脑";
+            chip = "未连接";
+        } else if (degraded) {
+            color = cWarn;
+            title = "连接正常 · 音频重连中";
+            sub = deviceLabel();
+            chip = "重连中";
+        } else {
+            color = cOk;
+            title = "已连接 · " + routeLabel;
+            sub = deviceLabel();
+            chip = "已连接";
+        }
+        ovBar.setBackground(shapeStroke(mix(cCard, color, 0.08f), tint(color, 0.48f), 18));
+        ovIcon.setColorFilter(color);
+        ovIcon.setBackground(shape(tint(color, 0.14f), 11));
+        tvOvTitle.setText(title);
+        tvOvTitle.setTextColor(host != null && !reconnecting && !connecting && !degraded ? cOk : color);
+        tvOvSub.setText(sub);
+        tvOvChip.setText(chip);
+        tvOvChip.setTextColor(color);
+        tvOvChip.setBackground(shape(tint(color, 0.15f), 12));
+
+        if (active) {
+            styleOverviewPill(tvOvRecv, audioConn ? "接收 · 正在播放" : "接收 · 已断开", audioConn ? cOk : cWarn, true);
+        } else {
+            styleOverviewPill(tvOvRecv, "接收 · 未开启", cDim, false);
+        }
+        if (upOn) {
+            styleOverviewPill(tvOvSend, upConn ? "发送 · 正在发送" : "发送 · 已断开", upConn ? cOk : cWarn, true);
+        } else {
+            styleOverviewPill(tvOvSend, "发送 · 未开启", cDim, false);
+        }
     }
 
     // ------------------------------------------------------------------ 连接页
@@ -536,8 +684,11 @@ public class MainActivity extends Activity {
 
         LinearLayout modeCard = card(page, 20);
         modeCard.addView(label("设置"));
-        tvAudioModeVal = row(modeCard, "audio", "音频模式", "5 / 10 / 20ms · 手机和电脑同步", audioModeLabel(), cAccent,
+        tvAudioModeVal = row(modeCard, "audio", "音频模式", "普通 / 极速 · 手机和电脑同步", audioModeLabel(), cAccent,
                 true, v -> chooseAudioMode());
+        addDivider(modeCard);
+        tvAudioBufferVal = row(modeCard, "audio", "播放缓冲", "断音/发糊时选「稳定」· 双端同步", bufferModeLabel(), cAccent,
+                true, v -> chooseBufferMode());
         addDivider(modeCard);
         tvAudioDelayVal = row(modeCard, "delay", "时延显示", "默认只显示总时延", delayModeLabel(), cAccent,
                 true, v -> chooseDelayView());
@@ -560,7 +711,7 @@ public class MainActivity extends Activity {
         hp.bottomMargin = dp(12);
         parent.addView(hero, hp);
 
-        ImageView heroIcon = iconView("audio", Color.WHITE, 44, 24);
+        ImageView heroIcon = iconView("connect", Color.WHITE, 44, 24);
         heroIcon.setBackground(accentGradient(14));
         hero.addView(heroIcon, new LinearLayout.LayoutParams(dp(44), dp(44)));
 
@@ -600,7 +751,43 @@ public class MainActivity extends Activity {
 
     private void buildAudioBlock(LinearLayout parent) {
         LinearLayout audioCard = card(parent, 20);
-        audioCard.addView(label("声音"));
+
+        // 顶部大状态条：未连接白/红，已连接绿；接收/发送/重连状态一眼可见
+        audioStateBox = new LinearLayout(this);
+        audioStateBox.setOrientation(LinearLayout.VERTICAL);
+        audioStateBox.setBackground(shapeStroke(cCard, tint(cDanger, 0.4f), 16));
+        audioStateBox.setPadding(dp(13), dp(11), dp(13), dp(11));
+        LinearLayout.LayoutParams aslp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        aslp.bottomMargin = dp(10);
+        audioCard.addView(audioStateBox, aslp);
+
+        tvAudioState = new TextView(this);
+        tvAudioState.setText("未连接电脑");
+        tvAudioState.setTextColor(cDanger);
+        tvAudioState.setTextSize(15f);
+        tvAudioState.setTypeface(medium());
+        tvAudioState.setIncludeFontPadding(false);
+        audioStateBox.addView(tvAudioState);
+
+        tvStats = new TextView(this);
+        tvStats.setText("请先在「连接」页连接电脑");
+        tvStats.setTextColor(cDim);
+        tvStats.setTextSize(10.5f);
+        tvStats.setIncludeFontPadding(false);
+        tvStats.setPadding(0, dp(5), 0, 0);
+        audioStateBox.addView(tvStats);
+
+        tvUp = new TextView(this);
+        tvUp.setText("");
+        tvUp.setTextColor(cDim);
+        tvUp.setTextSize(10.5f);
+        tvUp.setIncludeFontPadding(false);
+        tvUp.setVisibility(View.GONE);
+        tvUp.setPadding(0, dp(3), 0, 0);
+        audioStateBox.addView(tvUp);
+
+        audioCard.addView(label("接收 / 发送"));
 
         // 接收 / 发送 两个音频按钮
         LinearLayout audioRow = new LinearLayout(this);
@@ -647,22 +834,107 @@ public class MainActivity extends Activity {
         lbp.topMargin = dp(10);
         audioCard.addView(levelBar, lbp);
 
-        tvStats = new TextView(this);
-        tvStats.setText("48 kHz · " + audioModeLabel());
-        tvStats.setTextColor(cDim);
-        tvStats.setTextSize(10.5f);
-        tvStats.setIncludeFontPadding(false);
-        tvStats.setPadding(0, dp(7), 0, 0);
-        audioCard.addView(tvStats);
+        // 两路独立音量：发送（手机→电脑）和接收（电脑→手机）互不影响，可同时生效
+        addDivider(audioCard);
+        tvSendVol = volumeSlider(audioCard, "发送音量（手机 → 电脑）", volSend, v -> {
+            volSend = v;
+            UplinkService.volume = v / 100f;
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit().putInt("vol_send", v).apply();
+        });
+        tvRecvVol = volumeSlider(audioCard, "接收音量（电脑 → 手机）", volRecv, v -> {
+            volRecv = v;
+            AudioLinkService.volume = v / 100f;
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit().putInt("vol_recv", v).apply();
+        });
+        TextView volNote = new TextView(this);
+        volNote.setText("按 dB 均匀调节：0 dB 为原始音量，+6 dB 约 200%，+12 dB 约 400%；往左可衰减到静音。");
+        volNote.setTextColor(cDim);
+        volNote.setTextSize(10.5f);
+        volNote.setIncludeFontPadding(false);
+        volNote.setPadding(0, dp(6), 0, 0);
+        audioCard.addView(volNote);
+    }
 
-        tvUp = new TextView(this);
-        tvUp.setText("");
-        tvUp.setTextColor(cDim);
-        tvUp.setTextSize(10.5f);
-        tvUp.setIncludeFontPadding(false);
-        tvUp.setVisibility(View.GONE);
-        tvUp.setPadding(0, dp(3), 0, dp(1));
-        audioCard.addView(tvUp);
+    /** 把音量百分比（0~400，100=0dB）换算成 dB 滑条进度（0=静音，1=-40dB，401=0dB，521=+12dB）。 */
+    private int volProgressFromPct(int pct) {
+        if (pct <= 0) return 0;
+        double db = 20.0 * Math.log10(Math.max(1, pct) / 100.0);
+        int prog = (int) Math.round((db + 40.0) * 10.0) + 1;
+        return Math.max(1, Math.min(521, prog));
+    }
+
+    /** 把 dB 滑条进度换算回线性增益百分比（0~400），供音频服务使用。 */
+    private int volPctFromProgress(int progress) {
+        if (progress <= 0) return 0;
+        if (progress >= 521) return 400;
+        double db = -40.0 + (progress - 1) * 0.1;
+        double gain = Math.pow(10.0, db / 20.0);
+        return Math.max(0, Math.min(400, (int) Math.round(gain * 100.0)));
+    }
+
+    private String volDbLabel(int progress) {
+        if (progress <= 0) return "静音";
+        double db = -40.0 + (progress - 1) * 0.1;
+        if (Math.abs(db) < 0.05) return "0 dB";
+        return (db > 0 ? "+" : "") + String.format(java.util.Locale.US, "%.1f dB", db);
+    }
+
+    /** 一行标题 + dB 数值 + 滑条（按 dB 均匀调节，0 dB=原始音量，最高约 +12 dB≈400%）。 */
+    private TextView volumeSlider(LinearLayout parent, String title, int initial,
+                                  java.util.function.IntConsumer onChange) {
+        LinearLayout head = new LinearLayout(this);
+        head.setOrientation(LinearLayout.HORIZONTAL);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        hlp.topMargin = dp(10);
+        parent.addView(head, hlp);
+
+        TextView t = new TextView(this);
+        t.setText(title);
+        t.setTextColor(cText);
+        t.setTextSize(12.5f);
+        t.setTypeface(medium());
+        t.setIncludeFontPadding(false);
+        head.addView(t, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        final TextView val = new TextView(this);
+        final int initProg = volProgressFromPct(initial);
+        val.setText(volDbLabel(initProg));
+        val.setTextColor(cAccent);
+        val.setTextSize(11.5f);
+        val.setTypeface(medium());
+        val.setIncludeFontPadding(false);
+        head.addView(val);
+
+        SeekBar sb = new SeekBar(this);
+        sb.setMax(521);
+        sb.setProgress(initProg);
+        sb.setProgressTintList(android.content.res.ColorStateList.valueOf(cAccent));
+        sb.setProgressBackgroundTintList(android.content.res.ColorStateList.valueOf(cSoft));
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        slp.topMargin = dp(2);
+        parent.addView(sb, slp);
+        sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                val.setText(volDbLabel(progress));
+                if (fromUser) {
+                    onChange.accept(volPctFromProgress(progress));
+                }
+            }
+
+            @Override
+            public void onStartTrackingTouch(SeekBar seekBar) {
+            }
+
+            @Override
+            public void onStopTrackingTouch(SeekBar seekBar) {
+            }
+        });
+        return val;
     }
 
     /** 语音输入：按住手机说话，电脑端像麦克风一样收到声音并自动按下语音输入快捷键。 */
@@ -972,8 +1244,11 @@ public class MainActivity extends Activity {
             getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean("autoreconnect", checked).apply();
         });
         addDivider(conn);
-        tvAudioModeSetVal = row(conn, "audio", "音频模式", "5 / 10 / 20ms · 双端同步", audioModeLabel(), cAccent,
+        tvAudioModeSetVal = row(conn, "audio", "音频模式", "普通 / 极速 · 双端同步", audioModeLabel(), cAccent,
                 true, v -> chooseAudioMode());
+        addDivider(conn);
+        tvAudioBufferSetVal = row(conn, "audio", "播放缓冲", "低延迟 / 平衡 / 稳定 · 双端同步", bufferModeLabel(), cAccent,
+                true, v -> chooseBufferMode());
         addDivider(conn);
         LinearLayout udpRow = settingRow(conn, "cast", "UDP 音频", "延迟更低（实验）");
         Switch swUdp = new Switch(this);
@@ -995,7 +1270,7 @@ public class MainActivity extends Activity {
         // 权限与授权
         LinearLayout perms = card(page, 20);
         perms.addView(label("权限与授权"));
-        row(perms, "warning", "权限助手", "一键检查", "", cAccent,
+        row(perms, "warning", "权限助手", "连接/发送/说话无法使用时点这里检查", "", cAccent,
                 true, v -> showPermissionDialog());
         addDivider(perms);
         row(perms, "usb", "USB 调试", "USB 连接需开启", "", cDim,
@@ -1041,9 +1316,14 @@ public class MainActivity extends Activity {
 
     private String audioModeLabel() {
         String m = AudioLinkService.serverAudioMode;
-        if ("ultra".equals(m)) return "极低 5ms";
-        if ("standard".equals(m)) return "标准 20ms";
-        return "低延迟 10ms";
+        if ("fast".equals(m) || "ultra".equals(m)) return "极速模式";
+        return "普通模式";
+    }
+
+    private String bufferModeLabel() {
+        if ("stable".equals(bufferMode)) return "稳定";
+        if ("balanced".equals(bufferMode)) return "平衡";
+        return "低延迟";
     }
 
     private void updateModeLabels() {
@@ -1051,6 +1331,22 @@ public class MainActivity extends Activity {
         if (tvAudioDelayVal != null) tvAudioDelayVal.setText(delayModeLabel());
         if (tvAudioModeVal != null) tvAudioModeVal.setText(audioModeLabel());
         if (tvAudioModeSetVal != null) tvAudioModeSetVal.setText(audioModeLabel());
+        if (tvAudioBufferVal != null) tvAudioBufferVal.setText(bufferModeLabel());
+        if (tvAudioBufferSetVal != null) tvAudioBufferSetVal.setText(bufferModeLabel());
+    }
+
+    /** 电脑端或其它端改了播放缓冲模式时，同步到本机并立即调整本地预缓冲。 */
+    private void applyRemoteBuffer(String mode) {
+        if (mode == null || mode.isEmpty()) return;
+        String m = ("stable".equals(mode) || "balanced".equals(mode)) ? mode : "low";
+        if (m.equals(bufferMode) || System.currentTimeMillis() - lastBufferSetAt <= 1500) {
+            return;
+        }
+        bufferMode = m;
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString("audio_buffer", m).apply();
+        AudioLinkService.setBufferMode(m);
+        updateModeLabels();
+        refreshStatus();
     }
 
     /** 电脑端改动了音频模式或延迟显示模式时，同步到手机端设置与界面。 */
@@ -1168,12 +1464,11 @@ public class MainActivity extends Activity {
             toast("先连接电脑");
             return;
         }
-        final String[] values = {"ultra", "low", "standard"};
-        final String[] names = {"极低 5ms（延迟最低）", "低延迟 10ms（默认）", "标准 20ms（更稳）"};
+        final String[] values = {"fast", "normal"};
+        final String[] names = {"极速模式（5ms，延迟更低）", "普通模式（10ms，默认）"};
         int cur = 1;
         String m = AudioLinkService.serverAudioMode;
-        if ("ultra".equals(m)) cur = 0;
-        else if ("standard".equals(m)) cur = 2;
+        if ("fast".equals(m) || "ultra".equals(m)) cur = 0;
         new AlertDialog.Builder(this, dialogTheme())
                 .setTitle("音频模式")
                 .setSingleChoiceItems(names, cur, (d, which) -> {
@@ -1182,6 +1477,55 @@ public class MainActivity extends Activity {
                 })
                 .setNegativeButton("取消", null)
                 .show();
+    }
+
+    private void chooseBufferMode() {
+        if (host == null) {
+            toast("先连接电脑");
+            return;
+        }
+        final String[] values = {"low", "balanced", "stable"};
+        final String[] names = {
+                "低延迟（20ms 缓冲，默认）",
+                "平衡（50ms 缓冲，更稳）",
+                "稳定（100ms 缓冲，减少断音/发糊）"
+        };
+        int cur = 0;
+        for (int i = 0; i < values.length; i++) {
+            if (values[i].equals(bufferMode)) cur = i;
+        }
+        new AlertDialog.Builder(this, dialogTheme())
+                .setTitle("播放缓冲（越稳延迟略高）")
+                .setSingleChoiceItems(names, cur, (d, which) -> {
+                    d.dismiss();
+                    applyBufferMode(values[which]);
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void applyBufferMode(final String mode) {
+        lastBufferSetAt = System.currentTimeMillis();
+        bufferMode = mode;
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString("audio_buffer", mode).apply();
+        AudioLinkService.setBufferMode(mode);
+        updateModeLabels();
+        try {
+            postJson("/api/audio_buffer", new JSONObject().put("mode", mode), (resp, err) -> {
+                if (err == null && resp != null) {
+                    bufferMode = resp.optString("audio_buffer", mode);
+                    getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString("audio_buffer", bufferMode).apply();
+                    AudioLinkService.setBufferMode(bufferMode);
+                    updateModeLabels();
+                    refreshStatus();
+                    toast("播放缓冲：" + bufferModeLabel());
+                } else {
+                    toast("切换失败" + (err != null ? "：" + err.getMessage() : ""));
+                }
+            });
+        } catch (Exception e) {
+            toast("切换失败：" + e.getMessage());
+        }
     }
 
     private void applyAudioMode(final String mode) {
@@ -1331,7 +1675,7 @@ public class MainActivity extends Activity {
         blp.leftMargin = dp(8);
         row.addView(b, blp);
         if (here) {
-            b.setOnClickListener(v -> disconnectAll());
+            b.setOnClickListener(v -> confirmDisconnect());
         } else {
             b.setOnClickListener(v -> connectTo(c.host, c.port, kind));
         }
@@ -1420,12 +1764,17 @@ public class MainActivity extends Activity {
                 tabs[k].setBackground(on ? accentGradient(14) : null);
             }
         }
+        if (ovBar != null) {
+            // 连接页有自己的大状态主卡；其他页顶部固定显示连接总览
+            ovBar.setVisibility(i == 0 ? View.GONE : View.VISIBLE);
+        }
         getSharedPreferences(PREFS, MODE_PRIVATE).edit().putInt("tab", i).apply();
         if (i == 0) {
             refreshDeviceList();
         } else if (i == 2) {
             refreshFiles();
         }
+        refreshStatus();
     }
 
     private int tint(int color, float alpha) {
@@ -1433,6 +1782,50 @@ public class MainActivity extends Activity {
     }
 
     // ------------------------------------------------------------------ 权限助手
+    private void showRecordPermissionDialog(final int forWhat) {
+        String msg = forWhat == 2
+                ? "「按住说话」需要使用麦克风，请允许「录音」权限。"
+                : "「发送」需要采集手机正在播放的声音，请允许「录音」权限；下一步系统还会弹出投音授权。";
+        new AlertDialog.Builder(this, dialogTheme())
+                .setTitle("需要录音权限")
+                .setMessage(msg)
+                .setPositiveButton("去授权", (d, w) -> {
+                    pendingRecordFor = forWhat;
+                    requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_RECORD);
+                })
+                .setNeutralButton("打开设置", (d, w) -> openSystem(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS))
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void showRecordDeniedDialog(int forWhat) {
+        String what = forWhat == 2 ? "麦克风用不了" : "采不到手机正在播放的声音";
+        new AlertDialog.Builder(this, dialogTheme())
+                .setTitle("录音权限未开启")
+                .setMessage("没有录音权限，" + what + "。可以在系统设置里为本应用开启「录音」权限后再试。")
+                .setPositiveButton("去设置", (d, w) -> openSystem(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS))
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void showProjectionDeniedDialog() {
+        new AlertDialog.Builder(this, dialogTheme())
+                .setTitle("未授权投音")
+                .setMessage("需要允许系统投射/采集手机播放的声音，才能把手机声音发送到电脑。")
+                .setPositiveButton("重新授权", (d, w) -> askProjection())
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void showConnectFailedDialog(String addr) {
+        new AlertDialog.Builder(this, dialogTheme())
+                .setTitle("连接失败")
+                .setMessage("连不上 " + addr + "。请确认电脑端已启动、连接的是同一网络/USB；如果发送声音或按住说话没反应，也可以先检查一下权限。")
+                .setPositiveButton("权限检查", (d, w) -> showPermissionDialog())
+                .setNegativeButton("关闭", null)
+                .show();
+    }
+
     private boolean isIgnoringBattery() {
         try {
             android.os.PowerManager pm = (android.os.PowerManager) getSystemService(POWER_SERVICE);
@@ -1583,6 +1976,7 @@ public class MainActivity extends Activity {
         }
         VoiceInput.stop();
         manualDisconnect = true;
+        reconnecting = false;
         host = null;
         routeLabel = "";
         setConn("未连接", cWarn);
@@ -1617,10 +2011,12 @@ public class MainActivity extends Activity {
                 final String target = r.optString("target", "");
                 final String am = r.optString("audio_mode", "");
                 final String dv = r.optString("latency_view", "");
+                final String ab = r.optString("audio_buffer", "");
                 final boolean isPaired = r.optBoolean("paired", true);
                 final boolean isPending = r.optBoolean("pair_pending", false);
                 ui.post(() -> {
                     applyRemoteModes(am, dv);
+                    applyRemoteBuffer(ab);
                     paired = isPaired;
                     pairPending = isPending;
                     pcName = pc;
@@ -1773,7 +2169,18 @@ public class MainActivity extends Activity {
                     } else {
                         // 多台电脑：让用户选，不替用户猜
                         host = null;
+                        reconnecting = false;
                         showPicker(cands, linkKind);
+                    }
+                    return;
+                }
+                if (reconnecting) {
+                    // 掉线自动重连中：持续显示「连接已断开 / 正在重连…」，不要改成搜索提示
+                    setConn("已断开", cWarn);
+                    tvHero.setText("连接已断开");
+                    tvSub.setText("正在重连…");
+                    if (autoReconnect && !manualDisconnect) {
+                        ui.postDelayed(this::autoConnect, 4000);
                     }
                     return;
                 }
@@ -1789,6 +2196,7 @@ public class MainActivity extends Activity {
     /** 真正连接某台电脑：记住地址、更新界面、必要时切换正在播放的服务。 */
     private void connectTo(String h, int p, String kind) {
         manualDisconnect = false;
+        reconnecting = false;
         String old = host;
         int oldPort = port;
         boolean changed = old == null || !h.equals(old) || p != oldPort;
@@ -1803,7 +2211,7 @@ public class MainActivity extends Activity {
         tvSub.setText((pcName.isEmpty() ? "" : pcName + " · ") + h + ":" + p);
         tvHint.setText("");
         btnFix.setVisibility(View.GONE);
-        tvHero.setText(AudioLinkService.active ? "正在播放" : "准备就绪");
+        tvHero.setText("已连接");
         if (changed && UplinkService.active) {
             // 换了电脑，手机上行音频要停掉，避免继续推给旧地址
             Intent it = new Intent(this, UplinkService.class);
@@ -1851,7 +2259,7 @@ public class MainActivity extends Activity {
                         tvSub.setText("点「手动地址」可直接填 IP");
                     } else {
                         setConn(routeLabel, cOk);
-                        tvHero.setText(AudioLinkService.active ? "正在播放" : "准备就绪");
+                        tvHero.setText("已连接");
                     }
                     return;
                 }
@@ -1942,7 +2350,7 @@ public class MainActivity extends Activity {
                         if (Net.ping(fh, fp, 1200)) {
                             ui.post(() -> connectTo(fh, fp, "手动"));
                         } else {
-                            ui.post(() -> toast("连不上 " + fh + ":" + fp + "，检查电脑端是否启动、是否同一网络"));
+                            ui.post(() -> showConnectFailedDialog(fh + ":" + fp));
                         }
                     }).start();
                 })
@@ -2014,22 +2422,26 @@ public class MainActivity extends Activity {
             if (!Net.ping(h, p, 1500)) {
                 ui.post(() -> {
                     if (h.equals(host)) {
-                        host = null;
-                        if (AudioLinkService.active) {
-                            Intent it = new Intent(this, AudioLinkService.class);
-                            it.setAction(AudioLinkService.ACTION_STOP);
-                            startService(it);
-                        }
-                        if (UplinkService.active) {
-                            Intent it = new Intent(this, UplinkService.class);
-                            it.setAction(UplinkService.ACTION_STOP);
-                            startService(it);
-                        }
                         VoiceInput.stop();
                         setConn("已断开", cWarn);
                         tvHero.setText("连接已断开");
-                        tvSub.setText(autoReconnect ? "正在重连…" : "点击下方电脑重新连接");
-                        if (autoReconnect && !manualDisconnect) {
+                        boolean willReconnect = autoReconnect && !manualDisconnect;
+                        tvSub.setText(willReconnect ? "正在重连…" : "点击下方电脑重新连接");
+                        reconnecting = willReconnect;
+                        if (!willReconnect) {
+                            host = null;
+                            if (AudioLinkService.active) {
+                                Intent it = new Intent(this, AudioLinkService.class);
+                                it.setAction(AudioLinkService.ACTION_STOP);
+                                startService(it);
+                            }
+                            if (UplinkService.active) {
+                                Intent it = new Intent(this, UplinkService.class);
+                                it.setAction(UplinkService.ACTION_STOP);
+                                startService(it);
+                            }
+                        } else {
+                            // 服务自己会持续重连（界面显示「已断开 · 重连中」）；同时继续找可用的电脑地址
                             autoConnect();
                         }
                     }
@@ -2038,9 +2450,26 @@ public class MainActivity extends Activity {
         }).start();
     }
 
+    /** 断开前先确认，避免误触把正在接收/发送/语音中的连接断掉。 */
+    private void confirmDisconnect() {
+        if (host == null) {
+            disconnectAll();
+            return;
+        }
+        String target = (pcName == null || pcName.isEmpty() ? "" : pcName + "（") + host + ":" + port
+                + (pcName == null || pcName.isEmpty() ? "" : "）");
+        new AlertDialog.Builder(this, dialogTheme())
+                .setTitle("确认断开连接？")
+                .setMessage("将断开与 " + target + " 的连接，并停止正在进行的接收、发送和语音输入。")
+                .setPositiveButton("断开连接", (d, w) -> disconnectAll())
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
     /** 断开当前电脑：停止双向音频并清空选中，本次不自动重连。 */
     private void disconnectAll() {
         manualDisconnect = true;
+        reconnecting = false;
         host = null;
         port = DEFAULT_PORT;
         pcName = "";
@@ -2085,6 +2514,7 @@ public class MainActivity extends Activity {
         it.setAction(AudioLinkService.ACTION_START);
         it.putExtra(AudioLinkService.EXTRA_HOST, host);
         it.putExtra(AudioLinkService.EXTRA_PORT, port);
+        it.putExtra(AudioLinkService.EXTRA_DID, deviceId);
         if (Build.VERSION.SDK_INT >= 26) {
             startForegroundService(it);
         } else {
@@ -2110,7 +2540,7 @@ public class MainActivity extends Activity {
         }
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             pendingRecordFor = 1;
-            requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_RECORD);
+            showRecordPermissionDialog(1);
             return;
         }
         askProjection();
@@ -2124,8 +2554,7 @@ public class MainActivity extends Activity {
         }
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             pendingRecordFor = 2;
-            requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_RECORD);
-            toast("允许录音后再按住说话");
+            showRecordPermissionDialog(2);
             return;
         }
         if (!paired) {
@@ -2166,7 +2595,16 @@ public class MainActivity extends Activity {
         try {
             MediaProjectionManager mpm =
                     (MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE);
-            startActivityForResult(mpm.createScreenCaptureIntent(), REQ_PROJ);
+            Intent it;
+            if (Build.VERSION.SDK_INT >= 34) {
+                // Android 14+ 默认弹窗会要求先挑一个应用；指定「整个屏幕」后系统直接授权，
+                // 自动采集当前在放声音的应用，不用每次手动选应用。
+                it = mpm.createScreenCaptureIntent(
+                        MediaProjectionConfig.createConfigForDefaultDisplay());
+            } else {
+                it = mpm.createScreenCaptureIntent();
+            }
+            startActivityForResult(it, REQ_PROJ);
         } catch (Exception e) {
             toast("无法发起投音授权: " + e.getMessage());
         }
@@ -2177,6 +2615,7 @@ public class MainActivity extends Activity {
         it.setAction(UplinkService.ACTION_START);
         it.putExtra(UplinkService.EXTRA_HOST, host);
         it.putExtra(UplinkService.EXTRA_PORT, port);
+        it.putExtra(UplinkService.EXTRA_DID, deviceId);
         it.putExtra(UplinkService.EXTRA_CODE, resultCode);
         it.putExtra(UplinkService.EXTRA_DATA, data);
         if (Build.VERSION.SDK_INT >= 26) {
@@ -2197,7 +2636,7 @@ public class MainActivity extends Activity {
                     askProjection();
                 }
             } else {
-                toast(pendingRecordFor == 2 ? "没有录音权限，麦克风用不了" : "没有录音权限，采不到手机声音");
+                showRecordDeniedDialog(pendingRecordFor);
             }
             pendingRecordFor = 0;
         }
@@ -2222,35 +2661,122 @@ public class MainActivity extends Activity {
         }
     }
 
+    /** 音频页顶部大状态条：未连接白底红字，已连接/播放绿底，重连中橙黄底。 */
+    private void updateAudioStateBox(boolean active, boolean audioConn, boolean upOn, boolean upConn) {
+        if (audioStateBox == null || tvAudioState == null) return;
+        int color;
+        String title;
+        String st = AudioLinkService.status == null ? "" : AudioLinkService.status;
+        if (active && !audioConn) {
+            color = cWarn;
+            title = st.startsWith("连接中") ? "正在连接电脑…" : "接收已断开 · 重连中…";
+        } else if (upOn && !upConn) {
+            color = cWarn;
+            title = "发送已断开 · 重连中…";
+        } else if (active && upOn) {
+            color = cOk;
+            title = "正在接收 · 正在发送";
+        } else if (active) {
+            color = cOk;
+            title = "正在接收 · 正在播放";
+        } else if (upOn) {
+            color = cOk;
+            title = "正在发送手机声音";
+        } else if (reconnecting) {
+            color = cWarn;
+            title = "连接已断开 · 重连中…";
+        } else if (connecting) {
+            color = cWarn;
+            title = "正在搜索电脑…";
+        } else if (host == null) {
+            color = cDanger;
+            title = "未连接电脑";
+        } else {
+            color = cOk;
+            title = "已连接 · 已就绪";
+        }
+        audioStateBox.setBackground(shapeStroke(mix(cCard, color, 0.08f), tint(color, 0.48f), 16));
+        tvAudioState.setText(title);
+        tvAudioState.setTextColor(color);
+        if (active && audioConn) {
+            tvStats.setText(delayStatsText());
+        } else if (active) {
+            tvStats.setText(st.isEmpty() ? "等待重新连接" : st);
+        } else if (upOn && !upConn) {
+            String ust = UplinkService.status == null ? "" : UplinkService.status;
+            tvStats.setText(ust.startsWith("连接中") ? "正在连接电脑…" : "发送连接已断开，正在自动重连");
+        } else if (upOn) {
+            tvStats.setText("48 kHz · " + audioModeLabel() + " · 电平 " + UplinkService.level + "%");
+        } else if (host == null) {
+            tvStats.setText(connecting ? "正在查找同一网络 / USB 上的电脑" : "请先在「连接」页连接电脑");
+        } else if (reconnecting) {
+            tvStats.setText("正在自动重连…");
+        } else {
+            tvStats.setText("48 kHz · " + audioModeLabel() + " · 选择「接收」或「发送」");
+        }
+    }
+
+    /** 连接页主卡只显示“连没连、连了哪台”，不再被音频播放状态覆盖。 */
+    private void updateConnectHero() {
+        if (tvHero == null || connecting) return;
+        if (reconnecting) {
+            setConn("已断开", cWarn);
+            tvHero.setText("连接已断开");
+            tvSub.setText("正在重连…");
+            return;
+        }
+        if (host == null) return;
+        setConn(routeLabel, cOk);
+        tvHero.setText("已连接");
+        tvSub.setText(deviceLabel());
+    }
+
     private void refreshStatus() {
         updateModeLabels();
         boolean active = AudioLinkService.active;
+        boolean audioConn = active && AudioLinkService.connected;
+        boolean upOn = UplinkService.active;
+        boolean upConn = upOn && UplinkService.connected;
+
+        // 真实掉线时弹一次明显提示；重连期间反复重试不刷屏
+        if (active) {
+            if (AudioLinkService.dropCount > seenAudioDrops) {
+                seenAudioDrops = AudioLinkService.dropCount;
+                audioDropNotified = true;
+                toast("连接已断开，正在自动重连…");
+            }
+            if (audioConn && audioDropNotified) {
+                audioDropNotified = false;
+                toast("连接已重新建立");
+            }
+        } else {
+            seenAudioDrops = AudioLinkService.dropCount;
+            audioDropNotified = false;
+        }
+        if (upOn) {
+            if (UplinkService.dropCount > seenUplinkDrops) {
+                seenUplinkDrops = UplinkService.dropCount;
+                uplinkDropNotified = true;
+                toast("发送连接已断开，正在自动重连…");
+            }
+            if (upConn && uplinkDropNotified) {
+                uplinkDropNotified = false;
+                toast("发送连接已重新建立");
+            }
+        } else {
+            seenUplinkDrops = UplinkService.dropCount;
+            uplinkDropNotified = false;
+        }
+
         refreshUplink();
         refreshVoice();
         btnMain.setText(active ? "停止接收" : "接收");
         btnMain.setBackground(active ? shape(cDanger, 25) : accentGradient(25));
 
-        if (host == null) {
-            if (!connecting) {
-                tvStats.setText("48 kHz · " + audioModeLabel());
-            }
-        } else if (active) {
-            tvStats.setText(delayStatsText());
-        } else if (!connecting) {
-            String hs = tvHero.getText().toString();
-            if (!hs.contains("断开") && !hs.contains("未") && !hs.contains("没") && !hs.startsWith("正在")) {
-                tvStats.setText("已就绪");
-            }
-        }
-        levelBar.setProgress(active ? AudioLinkService.level : 0);
-        if (active) {
-            tvHero.setText("正在播放");
-        } else if (host != null && !connecting) {
-            String hs = tvHero.getText().toString();
-            if (!hs.contains("断开") && !hs.contains("未") && !hs.contains("没") && !hs.startsWith("正在")) {
-                tvHero.setText("准备就绪");
-            }
-        }
+        updateOverviewBar(active, audioConn, upOn, upConn);
+        updateAudioStateBox(active, audioConn, upOn, upConn);
+        updateConnectHero();
+        levelBar.setProgress(active && audioConn ? AudioLinkService.level : 0);
     }
 
     private String delayStatsText() {
@@ -2481,7 +3007,7 @@ public class MainActivity extends Activity {
                 }
                 startUplink(resultCode, data);
             } else {
-                toast("未授权，采不到手机声音");
+                showProjectionDeniedDialog();
             }
             return;
         }
@@ -2643,7 +3169,7 @@ public class MainActivity extends Activity {
         try {
             return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
         } catch (Exception e) {
-            return "1.0";
+            return "1.0.0";
         }
     }
 
