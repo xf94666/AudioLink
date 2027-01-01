@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import math
 import os
 import queue
 import re
@@ -47,10 +48,27 @@ FRAME_MS = 20
 FRAMES_PER_CHUNK = SAMPLE_RATE * FRAME_MS // 1000          # 960
 BYTES_PER_CHUNK = FRAMES_PER_CHUNK * CHANNELS * 2         # 3840
 
-# 播放缓冲模式：low=低延迟(20ms) / balanced=平衡(50ms) / stable=稳定(100ms)
-# PCM 本身不压缩，这里调的是抖动缓冲深度：越大越不容易断音/发糊，但延迟也越高。
-AUDIO_BUFFER_PREFILL_MS = {"low": 20, "balanced": 50, "stable": 100}
-AUDIO_BUFFER_SINK_FRAMES = {"low": 2, "balanced": 5, "stable": 10}   # 上行按 10ms/帧
+# 播放缓冲模式（手机 -> 电脑上行与下行共用三档）：
+#   low      = 极速：30ms 小缓冲 + 丢包 PLC 补偿，追求最低延迟
+#   balanced = 平衡：150ms 缓冲，兼顾延迟与稳定
+#   stable   = 稳定：300ms 大缓冲 + 时钟微调，宁可多等几百毫秒也尽量不断音
+# 旧值 integrity 自动归一为 stable，保持兼容。
+AUDIO_BUFFER_PREFILL_MS = {"low": 30, "balanced": 150, "stable": 300}
+AUDIO_BUFFER_MAX_MS = {"low": 60, "balanced": 1000, "stable": 4000}
+UPLINK_UNIT_MS = 5
+UPLINK_UNIT_FRAMES = SAMPLE_RATE * UPLINK_UNIT_MS // 1000          # 240
+UPLINK_UNIT_BYTES = UPLINK_UNIT_FRAMES * CHANNELS * 2             # 960
+UDP_UPLINK_MAGIC = b"AL"
+UDP_UPLINK_HDR = struct.Struct("<2sII")   # magic + seq(uint32) + sample_index(uint32)
+
+
+def normalize_buffer_mode(mode: str | None) -> str:
+    m = (mode or "").strip().lower()
+    if m in ("integrity", "complete", "full", "stable", "high", "quality", "完整", "稳定"):
+        return "stable"
+    if m in ("balanced", "balance", "mid", "平衡"):
+        return "balanced"
+    return "low"
 
 # 最近动态（TUI 面板显示；--plain 模式下同时打印到终端）
 LOG_LINES: deque[tuple[float, str]] = deque(maxlen=300)
@@ -475,29 +493,51 @@ async def ws_pump(pump: "AudioPump", ws: web.WebSocketResponse, q: asyncio.Queue
 # 反向音频：手机推上来的 PCM -> 电脑扬声器
 # --------------------------------------------------------------------------- #
 class AudioSink:
-    """把手机侧推上来的 20ms PCM 帧写进默认扬声器。
+    """把手机侧推上来的 PCM 写进默认扬声器（UDP / WebSocket 共用）。
 
-    队列满时丢最旧的一帧：宁可听出一次轻微跳音，也不要越攒越长的延迟。
+    - 最小处理单元 5ms（960 字节，48k 立体声 16bit），按序号放进抖动缓冲；
+    - low（极速）：预缓冲 30ms、最多排队 60ms；缺包立即用 PLC 基音延拓/淡出补上；
+    - balanced（平衡）：预缓冲 150ms、最多排队 1s；
+    - stable（稳定）：预缓冲 300ms、最多排队 4s；用 ±0.5% 重采样微调时钟漂移；
+    - UDP 带序号：重复/迟到包丢弃并计数，抖动缓冲满时丢最旧单元保证延迟有上限。
     """
 
     def __init__(self, device_hint: str = "") -> None:
         self.device_hint = device_hint or ""
-        self.queue: queue.Queue[bytes] = queue.Queue(maxsize=16)
-        # 抖动缓冲深度（帧数，每帧 10ms）：由音频缓冲模式决定，push 时按上限丢最旧帧，_play 攒够再出声
-        self.max_frames = 2
-        self.prefill_frames = 2
         self.device = ""
         self.error = ""
-        self.frames = 0
+        self.frames = 0          # 已输出单元数（5ms/单元，含 PLC 补偿）
         self.bytes = 0
         self.level = 0
         self.last_ts = 0.0
         self.starts = 0
         self.stops = 0
         self.reason = ""
+        self._mode = "low"
+        self.prefill_units = AUDIO_BUFFER_PREFILL_MS["low"] // UPLINK_UNIT_MS
+        self.max_units = AUDIO_BUFFER_MAX_MS["low"] // UPLINK_UNIT_MS
+        self.received = 0        # 收到的有效 5ms 单元数
+        self.dropped = 0         # 缓冲溢出丢弃
+        self.late = 0            # 迟到/已播放过的包
+        self.duplicates = 0      # 重复包
+        self.concealed = 0       # PLC 补偿单元数
+        self.gap_skipped = 0     # 缺包过久后跳过的次数
+        self.transport = ""      # "udp" / "ws"
+        self.last_seq = None
+        self._cond = threading.Condition()
+        self._units: dict[int, bytes] = {}
+        self._play_index: int | None = None
+        self._next_in: int | None = None
+        self._start_at = 0.0
+        self._pause_until = 0.0
+        self._last_push_ts = 0.0
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
+        # 播放线程私有：PLC 历史（最近约 40ms，float32，shape=(N,2)）
+        self._hist = None
+        self._conceal_run = 0
+        self._was_concealed = False
         # 手机→电脑「播放音量」：0.0~2.0 倍，1.0 为原始音量（电脑端网页/接口可调）
         self.volume = 1.0
 
@@ -505,39 +545,159 @@ class AudioSink:
     def active(self) -> bool:
         return bool(self._thread and self._thread.is_alive())
 
+    def queue_ms(self) -> int:
+        with self._cond:
+            return len(self._units) * UPLINK_UNIT_MS
+
     def set_buffer_mode(self, mode: str) -> None:
-        mode = mode if mode in AUDIO_BUFFER_SINK_FRAMES else "low"
-        frames = AUDIO_BUFFER_SINK_FRAMES[mode]
-        self.max_frames = frames
-        self.prefill_frames = frames
+        mode = normalize_buffer_mode(mode)
+        with self._cond:
+            old_prefill = self.prefill_units
+            self._mode = mode
+            self.prefill_units = max(1, AUDIO_BUFFER_PREFILL_MS[mode] // UPLINK_UNIT_MS)
+            self.max_units = max(self.prefill_units + 2, AUDIO_BUFFER_MAX_MS[mode] // UPLINK_UNIT_MS)
+            if self.active and self._play_index is not None:
+                if self.prefill_units > old_prefill:
+                    # 立刻切到更大缓冲：先暂停一小段让缓冲攒起来，避免切完马上又欠载
+                    now = time.time()
+                    extra = (self.prefill_units - old_prefill) * UPLINK_UNIT_MS / 1000.0
+                    self._start_at = max(self._start_at, now + extra)
+                    self._pause_until = max(self._pause_until, self._start_at)
+                self._trim_overflow_locked()
+            self._cond.notify_all()
+
+    def _max_conceal_units(self) -> int:
+        # 极速最多补 60ms；平衡 300ms；稳定最多补 400ms，超过就跳过或等新流
+        return {"low": 12, "balanced": 60, "stable": 80}.get(self._mode, 80)
+
+    def _trim_overflow_locked(self) -> None:
+        """缓冲超过上限：丢最旧单元，保证延迟有上限；若丢的正是下一播放位置就顺势前移。"""
+        while len(self._units) > self.max_units:
+            k = min(self._units)
+            self._units.pop(k, None)
+            self.dropped += 1
+            if self._play_index is not None and k == self._play_index:
+                self._play_index = min(self._units) if self._units else k + 1
+                self._conceal_run = 0
+                self._was_concealed = False
+
+    def _reset_locked(self, start_index: int, now: float) -> None:
+        self._units.clear()
+        self._play_index = start_index
+        self._next_in = start_index
+        self._start_at = now + self.prefill_units * UPLINK_UNIT_MS / 1000.0
+        self._pause_until = 0.0
+        self._conceal_run = 0
 
     def push(self, pcm: bytes) -> None:
-        self.last_ts = time.time()
+        """WebSocket 顺序流：无序号，按到达顺序排队。"""
+        if not pcm:
+            return
+        now = time.time()
+        self.last_ts = now
         if not self.active:
             self.start()
-        limit = max(1, int(self.max_frames))
-        while self.queue.qsize() >= limit:
-            try:
-                self.queue.get_nowait()
-            except queue.Empty:
-                break
-        try:
-            self.queue.put_nowait(pcm)
-        except queue.Full:
-            pass
+        with self._cond:
+            reset = (
+                self._play_index is None
+                or self.transport != "ws"
+                or now - self._last_push_ts > 1.2
+            )
+            self._last_push_ts = now
+            if reset:
+                self.transport = "ws"
+                self.last_seq = None
+                self._reset_locked(0, now)
+            for off in range(0, len(pcm), UPLINK_UNIT_BYTES):
+                chunk = pcm[off:off + UPLINK_UNIT_BYTES]
+                if len(chunk) < UPLINK_UNIT_BYTES:
+                    chunk = chunk + b"\x00" * (UPLINK_UNIT_BYTES - len(chunk))
+                self._units[self._next_in] = chunk
+                self._next_in += 1
+                self.received += 1
+            self.bytes += len(pcm)
+            self._trim_overflow_locked()
+            self._cond.notify_all()
+
+    def push_udp(self, seq: int, pcm: bytes, addr=None) -> None:
+        """UDP 带序号流：1 个包 = 1 个 5ms 单元，seq 从 0 递增。"""
+        if not pcm:
+            return
+        now = time.time()
+        self.last_ts = now
+        if not self.active:
+            self.start()
+        with self._cond:
+            reset = (
+                self._play_index is None
+                or self.transport != "udp"
+                or now - self._last_push_ts > 1.2
+            )
+            if not reset and self._play_index is not None:
+                # 手机端重启发送且序号回到 0（间隔很短时靠这里识别）
+                if self._next_in is not None and seq + 2000 < self._next_in:
+                    reset = True
+                # 一下跳前超过 1 秒，说明中间整段丢了：从新位置重新预缓冲
+                elif self._next_in is not None and seq > self._next_in + 200:
+                    reset = True
+            self._last_push_ts = now
+            if reset:
+                self.transport = "udp"
+                self.last_seq = None
+                self._reset_locked(seq, now)
+                log(f"手机→电脑 UDP 上行流开始：seq={seq} 预缓冲 {self.prefill_units * UPLINK_UNIT_MS}ms")
+            if seq < self._play_index:
+                self.late += 1
+                return
+            if seq in self._units:
+                self.duplicates += 1
+                return
+            chunk = pcm if len(pcm) == UPLINK_UNIT_BYTES else pcm[:UPLINK_UNIT_BYTES].ljust(UPLINK_UNIT_BYTES, b"\x00")
+            self._units[seq] = chunk
+            self.received += 1
+            self.bytes += len(pcm)
+            self.last_seq = seq
+            if self._next_in is None or seq >= self._next_in:
+                self._next_in = seq + 1
+            self._trim_overflow_locked()
+            self._cond.notify_all()
 
     def start(self) -> None:
+        old = None
         with self._lock:
             if self._thread and self._thread.is_alive():
                 if not self._stop.is_set():
                     return
-                self._thread.join(timeout=1.5)
-                if self._thread.is_alive():
-                    return
+                old = self._thread
+        if old is not None:
+            old.join(timeout=1.5)
+            if old.is_alive():
+                return
+        with self._lock:
+            if self._thread and self._thread.is_alive() and not self._stop.is_set():
+                return
             self.error = ""
             self.frames = 0
             self.bytes = 0
             self.level = 0
+            self.received = 0
+            self.dropped = 0
+            self.late = 0
+            self.duplicates = 0
+            self.concealed = 0
+            self.gap_skipped = 0
+            self.transport = ""
+            self.last_seq = None
+            with self._cond:
+                self._play_index = None
+                self._next_in = None
+                self._start_at = 0.0
+                self._pause_until = 0.0
+                self._last_push_ts = 0.0
+                self._units.clear()
+            self._hist = None
+            self._conceal_run = 0
+            self._was_concealed = False
             self.starts += 1
             self._stop.clear()
             self._thread = threading.Thread(target=self._play, name="audiolink-sink", daemon=True)
@@ -546,6 +706,8 @@ class AudioSink:
 
     def stop(self) -> None:
         self._stop.set()
+        with self._cond:
+            self._cond.notify_all()
 
     def pick_speaker(self):
         """有 device_hint 时按名字找虚拟声卡（如 CABLE Input），否则用系统默认扬声器。"""
@@ -566,6 +728,70 @@ class AudioSink:
         except Exception:
             return False
 
+    # ------------------------------------------------------------------ PLC
+    def _plc(self, np, out_frames: int):
+        """丢包隐藏：有基音就按基音周期延拓（NetEQ Expand 思路），否则重复尾音并衰减。"""
+        hist = self._hist
+        if hist is None or len(hist) < 120:
+            return np.zeros((out_frames, CHANNELS), dtype=np.float32)
+        last = hist[-min(len(hist), 1440):]
+        mono = last.mean(axis=1).astype(np.float64)
+        mono -= mono.mean()
+        n = len(mono)
+        lag_min = int(0.0025 * SAMPLE_RATE)
+        lag_max = min(int(0.015 * SAMPLE_RATE), n - 120)
+        decay = max(0.02, 0.95 ** self._conceal_run)
+        voiced = False
+        gen = None
+        if lag_max > lag_min + 8 and n >= 480:
+            # 降采样 2 倍粗搜，再回到原采样率细搜
+            x = mono[::2]
+            n2 = len(x)
+            lmin = max(2, lag_min // 2)
+            lmax = min(n2 - 60, lag_max // 2)
+            best_l2, best_c = 0, 0.0
+            for l in range(lmin, lmax + 1):
+                a = x[l:]
+                b = x[:-l]
+                den = math.sqrt(float(np.dot(a, a)) * float(np.dot(b, b))) + 1e-12
+                if den <= 1e-9:
+                    continue
+                c = float(np.dot(a, b)) / den
+                if c > best_c:
+                    best_c, best_l2 = c, l
+            best_l, best_corr = 0, 0.0
+            if best_l2 > 0:
+                center = best_l2 * 2
+                for l in range(max(lag_min, center - 2), min(lag_max, center + 2) + 1):
+                    a = mono[l:]
+                    b = mono[:-l]
+                    den = math.sqrt(float(np.dot(a, a)) * float(np.dot(b, b))) + 1e-12
+                    if den <= 1e-9:
+                        continue
+                    c = float(np.dot(a, b)) / den
+                    if c > best_corr:
+                        best_corr, best_l = c, l
+            if best_l >= lag_min and best_corr >= 0.45:
+                period = best_l
+                period_data = last[n - period:n]
+                reps = (out_frames + period - 1) // period
+                gen = np.tile(period_data, (reps, 1))[:out_frames].astype(np.float32)
+                voiced = True
+        if not voiced:
+            # 清音/不稳定：重复最后一段并衰减
+            if n >= out_frames:
+                gen = last[n - out_frames:n].astype(np.float32).copy()
+            else:
+                gen = np.zeros((out_frames, CHANNELS), dtype=np.float32)
+                gen[out_frames - n:] = last
+        # 响度跟随最近 20ms 的能量，再按连续丢包次数平滑衰减，避免补偿段忽大忽小/突然断掉
+        recent = last[-min(len(last), 960):]
+        recent_rms = math.sqrt(float(np.mean(recent * recent)) + 1e-12)
+        gen_rms = math.sqrt(float(np.mean(gen * gen)) + 1e-12)
+        if recent_rms > 1e-4 and gen_rms > 1e-6:
+            gen = gen * min(2.0, recent_rms / gen_rms)
+        return (gen * decay).astype(np.float32)
+
     def _play(self) -> None:
         com_owned = False
         try:
@@ -580,49 +806,141 @@ class AudioSink:
                 raise RuntimeError("未安装 soundcard，无法播放手机音频")
             speaker = self.pick_speaker()
             self.device = speaker.name
-            # 播放端固定按 10ms 切片写入，兼容手机端发来的 10ms / 20ms 帧
-            play_frames = SAMPLE_RATE * 10 // 1000
+            play_frames = UPLINK_UNIT_FRAMES
+            # Windows 共享模式音频周期通常是 10ms：一次 play 240 帧(5ms) 会按 10ms 阻塞、
+            # 实际播放慢一半导致缓冲堆积和断续，改成攒两个 5ms 单元按 480 帧(10ms) 播放。
+            play_chunk = play_frames * 2
+            pending = None
+
+            def flush_pending():
+                nonlocal pending
+                if pending is None:
+                    return
+                block = pending
+                pending = None
+                if block.shape[0] < play_chunk:
+                    block = np.pad(block, ((0, play_chunk - block.shape[0]), (0, 0)))
+                elif block.shape[0] > play_chunk:
+                    block = block[:play_chunk]
+                try:
+                    player.play(block)
+                except Exception as exc:
+                    self.reason = f"播放异常: {exc}"
+                    time.sleep(0.2)
+
             with speaker.player(samplerate=SAMPLE_RATE, channels=CHANNELS,
-                                blocksize=play_frames) as player:
-                primed = False
+                                blocksize=play_chunk) as player:
                 while not self._stop.is_set():
-                    if not primed:
-                        # 稳定/平衡模式先攒够预缓冲再出声，避免一来数据就播导致一遇到抖动就断音
-                        if self.queue.qsize() < max(1, int(self.prefill_frames)):
-                            if self.frames and time.time() - self.last_ts > 5:
+                    now = time.time()
+                    with self._cond:
+                        if self._play_index is None:
+                            if self.frames and now - self.last_ts > 5:
                                 self.reason = "空闲 5 秒自动停止"
                                 break
-                            time.sleep(0.002)
+                            self._cond.wait(0.05)
                             continue
-                        primed = True
-                    try:
-                        pcm = self.queue.get(timeout=0.05)
-                    except queue.Empty:
-                        primed = False
-                        # 手机端异常退出（没发关闭帧）时，5 秒后自动收摊，避免线程常驻
-                        if self.frames and time.time() - self.last_ts > 5:
-                            self.reason = "空闲 5 秒自动停止"
-                            break
-                        continue
-                    arr = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
+                        wait_ts = max(self._start_at, self._pause_until)
+                        if now < wait_ts:
+                            self._cond.wait(max(0.001, min(0.05, wait_ts - now)))
+                            continue
+                        idx = self._play_index
+                        pcm = self._units.pop(idx, None)
+                        fill = len(self._units)
+                        if pcm is not None:
+                            self._play_index = idx + 1
+                            self._conceal_run = 0
+                        else:
+                            if not self._units and now - self.last_ts > 0.12:
+                                # 流已结束/长时间无新包：停止继续猜音，避免结尾拖出一截补偿声
+                                flush_pending()
+                                self._play_index = None
+                                continue
+                            if self._conceal_run >= self._max_conceal_units():
+                                if self._units:
+                                    # 缓存里还有更新的数据：跳过这段空洞，避免一直补静音
+                                    self._play_index = min(self._units)
+                                    self._conceal_run = 0
+                                    self.gap_skipped += 1
+                                    self._was_concealed = False
+                                    flush_pending()
+                                    continue
+                                # 没有可播数据：挂起等下一段新流，避免序号错位
+                                flush_pending()
+                                self._play_index = None
+                                continue
+                            self._conceal_run += 1
+                            self._play_index = idx + 1
+                    # ---- 锁外生成并播放 5ms ----
+                    if pcm is not None:
+                        arr = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
+                        arr = arr.reshape(-1, CHANNELS)
+                        if arr.shape[0] < play_frames:
+                            arr = np.pad(arr, ((0, play_frames - arr.shape[0]), (0, 0)))
+                        elif arr.shape[0] > play_frames:
+                            arr = arr[:play_frames]
+                        if self._was_concealed:
+                            # 从丢包补偿切回真实音频时，开头 2.5ms 淡入避免爆音
+                            ramp = np.linspace(0.0, 1.0, 120, dtype=np.float32)[:, None]
+                            arr = arr.copy()
+                            arr[:len(ramp)] *= ramp[:min(len(ramp), len(arr))]
+                        self._was_concealed = False
+                    else:
+                        arr = self._plc(np, play_frames)
+                        self._was_concealed = True
+                        self.concealed += 1
+                    # 更新 PLC 历史（保存最近 40ms 原始信号）
+                    if self._hist is None or len(self._hist) == 0:
+                        self._hist = arr.astype(np.float32).copy()
+                    else:
+                        self._hist = np.concatenate((self._hist, arr.astype(np.float32)), axis=0)
+                        if len(self._hist) > 1920:
+                            self._hist = self._hist[-1920:]
+                    # 时钟漂移补偿：真实帧按缓冲深度微调播放速率（±0.4% / ±0.5%）
+                    if pcm is not None:
+                        err = fill - self.prefill_units
+                        if self._mode == "low":
+                            kp, maxd = 0.0015, 0.004
+                        elif self._mode == "balanced":
+                            kp, maxd = 0.0006, 0.005
+                        else:
+                            kp, maxd = 0.0003, 0.005
+                        rate = 1.0 + max(-maxd, min(maxd, err * kp))
+                        if abs(rate - 1.0) > 2e-4:
+                            out_len = max(8, int(round(play_frames / rate)))
+                            if out_len != play_frames:
+                                # 三次插值重采样（比线性插值失真小很多，避免时钟微调时声音发毛）
+                                pos = np.linspace(0.0, play_frames - 1, out_len, dtype=np.float32)
+                                i = np.floor(pos).astype(np.int32)
+                                f = (pos - i).astype(np.float32)[:, None]
+                                src_len = play_frames
+                                i0 = np.clip(i - 1, 0, src_len - 1)
+                                i1 = np.clip(i, 0, src_len - 1)
+                                i2 = np.clip(i + 1, 0, src_len - 1)
+                                i3 = np.clip(i + 2, 0, src_len - 1)
+                                p0, p1, p2, p3 = arr[i0], arr[i1], arr[i2], arr[i3]
+                                arr = 0.5 * (
+                                    2.0 * p1
+                                    + (-p0 + p2) * f
+                                    + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * f * f
+                                    + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * f * f * f
+                                )
+                                arr = arr.astype(np.float32)
                     g = self.volume
                     if abs(g - 1.0) > 1e-3:
                         arr = _apply_gain_np(arr, np, g)
-                    step = play_frames * CHANNELS
-                    if arr.size % step:
-                        arr = np.pad(arr, (0, step - (arr.size % step)))
-                    for off in range(0, arr.size, step):
-                        chunk = arr[off:off + step].reshape(-1, CHANNELS)
+                    self.frames += 1
+                    self.level = int(min(100, float(np.abs(arr).max()) * 100))
+                    if pending is None:
+                        pending = arr
+                    else:
+                        block = np.concatenate((pending, arr), axis=0)
+                        pending = None
                         try:
-                            player.play(chunk)
+                            player.play(block)
                         except Exception as exc:
-                            # 输出设备瞬断（切设备/驱动抖动）不该让整条链路停掉
                             self.reason = f"播放异常: {exc}"
                             time.sleep(0.2)
-                            break
-                        self.frames += 1
-                        self.level = int(min(100, float(np.abs(chunk).max()) * 100))
-                    self.bytes += len(pcm)
+                flush_pending()
         except Exception as exc:
             self.error = f"{type(exc).__name__}: {exc}"
             self.reason = self.error
@@ -638,6 +956,41 @@ class AudioSink:
                     ctypes.windll.ole32.CoUninitialize()
                 except Exception:
                     pass
+
+
+class UplinkUdpProtocol(asyncio.DatagramProtocol):
+    """手机 → 电脑 UDP 上行：包头 10 字节（"AL" + seq + sample_index）+ 960B PCM。"""
+
+    def __init__(self, app: web.Application) -> None:
+        self.app = app
+
+    def connection_made(self, transport) -> None:
+        self.transport = transport
+        try:
+            sock = transport.get_extra_info("socket")
+            if sock is not None:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 20)
+        except Exception:
+            pass
+
+    def datagram_received(self, data: bytes, addr) -> None:
+        try:
+            if len(data) <= UDP_UPLINK_HDR.size or data[:2] != UDP_UPLINK_MAGIC:
+                return
+            seq, _sample_idx = struct.unpack_from("<II", data, 2)
+            pcm = data[UDP_UPLINK_HDR.size:]
+            app = self.app
+            ip = addr[0] if addr else ""
+            if not _selected_matches(app, ip):
+                return
+            sink: AudioSink = app["sink"]
+            if app.get("udp_uplink_src") != ip:
+                app["udp_uplink_src"] = ip
+                log(f"手机→电脑 UDP 上行: 来自 {ip}:{addr[1]}")
+            sink.push_udp(seq, pcm, addr)
+            app["udp_uplink_last_ts"] = time.time()
+        except Exception:
+            pass
 
 
 # --------------------------------------------------------------------------- #
@@ -952,8 +1305,12 @@ async def api_state(request: web.Request) -> web.Response:
     phone_ring = int(pl.get("ring_ms", 0)) if phone_fresh else 0
     phone_hw = int(pl.get("hw_ms", 0)) if phone_fresh else 0
     pc_total = pump.cap_ms + pump.queue_ms
-    uplink_fresh = bool(request.app.get("uplinks")) and (time.time() - sink.last_ts <= 2.5)
+    now_ts = time.time()
+    udp_up_fresh = (now_ts - getattr(sink, "_last_push_ts", 0) <= 2.5)
+    uplink_fresh = (bool(request.app.get("uplinks")) or udp_up_fresh) and (now_ts - sink.last_ts <= 2.5)
     uplink_active = bool(sink.active and uplink_fresh)
+    up_units = sink.received + sink.concealed
+    up_loss = round(100.0 * sink.concealed / up_units, 1) if up_units > 0 else 0.0
     return web.json_response(
         {
             "audio_active": pump.active,
@@ -980,6 +1337,17 @@ async def api_state(request: web.Request) -> web.Response:
             "uplink_starts": sink.starts,
             "uplink_stops": sink.stops,
             "uplink_reason": sink.reason,
+            "uplink_transport": sink.transport,
+            "uplink_buffer_ms": sink.queue_ms(),
+            "uplink_prefill_ms": int(sink.prefill_units * UPLINK_UNIT_MS),
+            "uplink_received": sink.received,
+            "uplink_concealed": sink.concealed,
+            "uplink_dropped": sink.dropped,
+            "uplink_late": sink.late,
+            "uplink_duplicates": sink.duplicates,
+            "uplink_gap_skipped": sink.gap_skipped,
+            "uplink_loss_pct": up_loss,
+            "uplink_udp_port": request.app.get("uplink_udp_port", 0),
             "pc_muted": request.app["vol"].get_mute(),
             "uplink_volume": int(round(sink.volume * 100)),
             "downlink_volume": int(round(pump.volume * 100)),
@@ -1095,8 +1463,7 @@ def audio_mode_name(frame_ms: int) -> str:
 
 
 def audio_buffer_name(app: web.Application) -> str:
-    mode = str(app.get("audio_buffer", "low")).strip().lower()
-    return mode if mode in AUDIO_BUFFER_PREFILL_MS else "low"
+    return normalize_buffer_mode(app.get("audio_buffer", "low"))
 
 
 def _dv(app: web.Application) -> dict:
@@ -1325,25 +1692,32 @@ async def api_mode(request: web.Request) -> web.Response:
 
 
 async def api_audio_buffer(request: web.Request) -> web.Response:
-    """切换播放缓冲/稳定性模式：low=低延迟(20ms)、balanced=平衡(50ms)、stable=稳定(100ms)。"""
+    """切换传输/播放模式：low=极速（低延迟+PLC 遮掩）、integrity=完整（大缓冲尽量不断音）。
+
+    兼容旧值 balanced / stable（统一归一为 integrity）。
+    """
     try:
         data = await request.json()
     except Exception:
         data = {}
     raw = str(data.get("mode", "")).strip().lower()
-    aliases = {
-        "low": "low", "latency": "low", "lowlat": "low", "fast": "low", "低延迟": "low",
-        "balanced": "balanced", "balance": "balanced", "mid": "balanced", "平衡": "balanced",
-        "stable": "stable", "high": "stable", "quality": "stable", "稳定": "stable",
+    valid = {
+        "low", "latency", "lowlat", "fast", "低延迟", "极速",
+        "balanced", "balance", "mid", "平衡",
+        "stable", "integrity", "complete", "full", "high", "quality", "稳定", "完整",
     }
-    mode = aliases.get(raw)
-    if mode is None:
+    if raw not in valid:
         return web.json_response(
-            {"ok": False, "error": "mode 必须是 low、balanced 或 stable"}, status=400)
+            {"ok": False, "error": "mode 必须是 low（极速）、balanced（平衡）或 stable（稳定）"}, status=400)
+    mode = normalize_buffer_mode(raw)
     request.app["audio_buffer"] = mode
     request.app["sink"].set_buffer_mode(mode)
     ms = AUDIO_BUFFER_PREFILL_MS[mode]
-    names = {"low": "低延迟（20ms）", "balanced": "平衡（50ms）", "stable": "稳定（100ms）"}
+    names = {
+        "low": "极速（上行 30ms 缓冲 + 丢包补偿）",
+        "balanced": "平衡（上行 150ms 缓冲）",
+        "stable": "稳定（上行 300ms 大缓冲）",
+    }
     log(f"播放缓冲模式切换: {names[mode]}")
     return web.json_response({"ok": True, "audio_buffer": mode, "prefill_ms": ms})
 
@@ -1848,12 +2222,12 @@ textarea:focus{border-color:var(--acc)}
       <button class="modebtn" data-mode="fast" id="m_fast">极速模式</button>
     </div>
     <div class="row" style="margin-top:8px;gap:8px">
-      <span class="mono" style="flex:none">播放缓冲</span>
-      <button class="modebtn bufbtn on" data-buf="low">低延迟</button>
+      <span class="mono" style="flex:none">传输模式</span>
+      <button class="modebtn bufbtn on" data-buf="low">极速</button>
       <button class="modebtn bufbtn" data-buf="balanced">平衡</button>
       <button class="modebtn bufbtn" data-buf="stable">稳定</button>
     </div>
-    <div class="note" style="margin-top:4px">PCM 不压缩，缓冲越大越不容易断音/发糊，但延迟会增加（低延迟 20ms / 平衡 50ms / 稳定 100ms）。</div>
+    <div class="note" style="margin-top:4px">极速：UDP 不重传，上行约 30ms 缓冲，丢包用预测延拓补上，延迟最低；平衡：约 150ms 缓冲；稳定：约 300ms 大缓冲 + 时钟微调，宁可多等一点也尽量不断音、不丢字。</div>
     <div class="row" style="margin-top:8px;gap:8px">
       <span class="mono" style="flex:none">延迟显示</span>
       <button class="lvbtn modebtn on" data-lv="total">总时延</button>
@@ -2340,8 +2714,16 @@ setInterval(async () => {
     $('#udot').className = 'dot' + (on ? ' on' : ((lost || d.uplink_error) ? ' warn' : ''));
     $('#ustat').textContent = on ? '正在播放' : (lost ? '手机已断开' : (d.uplink_error ? '电脑音频异常' : '未开始'));
     if (on) {
-      $('#uinfo').textContent = '帧 ' + d.uplink_frames + ' · ' + Math.round(d.uplink_bytes / 1024) +
-        ' KB · 电平 ' + d.uplink_level + '%';
+      const tr = d.uplink_transport === 'udp' ? 'UDP' : (d.uplink_transport === 'ws' ? 'WebSocket' : '—');
+      let extra = '';
+      if (d.uplink_transport === 'udp') {
+        extra = ' · 延迟 ' + d.uplink_buffer_ms + 'ms 缓冲'
+          + (d.uplink_loss_pct > 0 ? (' · 补偿 ' + d.uplink_loss_pct + '%（' + d.uplink_concealed + ' 帧）') : ' · 无丢包');
+        if (d.uplink_late > 0) extra += ' · 迟到 ' + d.uplink_late;
+        if (d.uplink_dropped > 0) extra += ' · 溢出丢 ' + d.uplink_dropped;
+      }
+      $('#uinfo').textContent = tr + ' · 帧 ' + d.uplink_frames + ' · ' + Math.round(d.uplink_bytes / 1024) +
+        ' KB · 电平 ' + d.uplink_level + '%' + extra;
     } else {
       $('#uinfo').textContent = lost ? '连接已断开，手机重新发送后会自动恢复' : (d.uplink_error || '');
     }
@@ -3345,6 +3727,8 @@ async def run(args: argparse.Namespace) -> None:
     app["base"] = base
     app["uplinks"] = {}
     app["port"] = args.port
+    app["uplink_udp_port"] = 0
+    app["uplink_udp_transport"] = None
     app["phone_latency"] = {}
     app["latency_view"] = "total"
     app["audio_buffer"] = "low"
@@ -3401,6 +3785,12 @@ async def run(args: argparse.Namespace) -> None:
         sink.stop()
         _voice_release(app)
         app["bcast"].cancel()
+        udp_tr = app.get("uplink_udp_transport")
+        if udp_tr is not None:
+            try:
+                udp_tr.close()
+            except Exception:
+                pass
         if app.get("udp_sock") is not None:
             try:
                 app["udp_sock"].close()
@@ -3409,6 +3799,18 @@ async def run(args: argparse.Namespace) -> None:
 
     app.on_startup.append(on_startup)
     app.on_cleanup.append(on_cleanup)
+
+    # UDP 上行接收：与 HTTP 同端口（UDP/TCP 端口互不影响），收手机发来的带序号音频包
+    try:
+        udp_up_tr, _ = await asyncio.get_running_loop().create_datagram_endpoint(
+            lambda: UplinkUdpProtocol(app),
+            local_addr=(args.bind, args.port),
+        )
+        app["uplink_udp_transport"] = udp_up_tr
+        app["uplink_udp_port"] = args.port
+        log(f"UDP 上行接收已启动: 端口 {args.port}")
+    except OSError as exc:
+        log(f"UDP 上行接收未启动（将只能走 WebSocket 上行）: {exc}")
 
     runner = web.AppRunner(app, access_log=None)
     await runner.setup()

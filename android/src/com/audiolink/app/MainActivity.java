@@ -89,7 +89,7 @@ public class MainActivity extends Activity {
     private boolean udpAudio = false;
     private int volSend = 100;   // 发送音量（手机→电脑）线性增益百分比，0~400
     private int volRecv = 100;   // 接收音量（电脑→手机）线性增益百分比，0~400
-    private String bufferMode = "low";   // 播放缓冲：low 低延迟 / balanced 平衡 / stable 稳定
+    private String bufferMode = "low";   // 传输模式：low 极速 / balanced 平衡 / stable 稳定
     private long lastBufferSetAt = 0;
     private boolean manualDisconnect = false;
     private boolean reconnecting = false;   // 连接掉线后正在自动重连：界面持续显示「连接已断开」
@@ -192,13 +192,13 @@ public class MainActivity extends Activity {
             getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString("did", deviceId).apply();
         }
         autoReconnect = getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean("autoreconnect", true);
-        udpAudio = getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean("udp_audio", false);
+        udpAudio = getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean("udp_audio_v2", true);
         volSend = getSharedPreferences(PREFS, MODE_PRIVATE).getInt("vol_send", 100);
         volRecv = getSharedPreferences(PREFS, MODE_PRIVATE).getInt("vol_recv", 100);
         if (volSend < 0 || volSend > 400) volSend = 100;
         if (volRecv < 0 || volRecv > 400) volRecv = 100;
-        bufferMode = getSharedPreferences(PREFS, MODE_PRIVATE).getString("audio_buffer", "low");
-        if (!"balanced".equals(bufferMode) && !"stable".equals(bufferMode)) bufferMode = "low";
+        bufferMode = AudioLinkService.normalizeBufferMode(
+                getSharedPreferences(PREFS, MODE_PRIVATE).getString("audio_buffer", "low"));
         UplinkService.volume = volSend / 100f;
         AudioLinkService.volume = volRecv / 100f;
         AudioLinkService.setBufferMode(bufferMode);
@@ -687,7 +687,7 @@ public class MainActivity extends Activity {
         tvAudioModeVal = row(modeCard, "audio", "音频模式", "普通 / 极速 · 手机和电脑同步", audioModeLabel(), cAccent,
                 true, v -> chooseAudioMode());
         addDivider(modeCard);
-        tvAudioBufferVal = row(modeCard, "audio", "播放缓冲", "断音/发糊时选「稳定」· 双端同步", bufferModeLabel(), cAccent,
+        tvAudioBufferVal = row(modeCard, "audio", "传输模式", "极速低延迟 / 平衡 / 稳定不断音 · 双端同步", bufferModeLabel(), cAccent,
                 true, v -> chooseBufferMode());
         addDivider(modeCard);
         tvAudioDelayVal = row(modeCard, "delay", "时延显示", "默认只显示总时延", delayModeLabel(), cAccent,
@@ -1247,18 +1247,18 @@ public class MainActivity extends Activity {
         tvAudioModeSetVal = row(conn, "audio", "音频模式", "普通 / 极速 · 双端同步", audioModeLabel(), cAccent,
                 true, v -> chooseAudioMode());
         addDivider(conn);
-        tvAudioBufferSetVal = row(conn, "audio", "播放缓冲", "低延迟 / 平衡 / 稳定 · 双端同步", bufferModeLabel(), cAccent,
+        tvAudioBufferSetVal = row(conn, "audio", "传输模式", "极速 30ms / 平衡 150ms / 稳定 300ms · 双端同步", bufferModeLabel(), cAccent,
                 true, v -> chooseBufferMode());
         addDivider(conn);
-        LinearLayout udpRow = settingRow(conn, "cast", "UDP 音频", "延迟更低（实验）");
+        LinearLayout udpRow = settingRow(conn, "cast", "UDP 传输", "双向优先 UDP，不重传（默认开）");
         Switch swUdp = new Switch(this);
         swUdp.setChecked(udpAudio);
         swUdp.setPadding(0, 0, 0, 0);
         udpRow.addView(swUdp);
         swUdp.setOnCheckedChangeListener((b, checked) -> {
             udpAudio = checked;
-            getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean("udp_audio", checked).apply();
-            toast(checked ? "UDP 音频已开启，重新点「接收」生效" : "已切回 WebSocket 传输");
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean("udp_audio_v2", checked).apply();
+            toast(checked ? "UDP 传输已开启，重新点「接收 / 发送」生效" : "已切回 WebSocket 传输，重新点「接收 / 发送」生效");
         });
         addDivider(conn);
         row(conn, "battery", "后台保活", "电池优化", "", cDim,
@@ -1323,7 +1323,7 @@ public class MainActivity extends Activity {
     private String bufferModeLabel() {
         if ("stable".equals(bufferMode)) return "稳定";
         if ("balanced".equals(bufferMode)) return "平衡";
-        return "低延迟";
+        return "极速";
     }
 
     private void updateModeLabels() {
@@ -1338,7 +1338,7 @@ public class MainActivity extends Activity {
     /** 电脑端或其它端改了播放缓冲模式时，同步到本机并立即调整本地预缓冲。 */
     private void applyRemoteBuffer(String mode) {
         if (mode == null || mode.isEmpty()) return;
-        String m = ("stable".equals(mode) || "balanced".equals(mode)) ? mode : "low";
+        String m = AudioLinkService.normalizeBufferMode(mode);
         if (m.equals(bufferMode) || System.currentTimeMillis() - lastBufferSetAt <= 1500) {
             return;
         }
@@ -1486,16 +1486,16 @@ public class MainActivity extends Activity {
         }
         final String[] values = {"low", "balanced", "stable"};
         final String[] names = {
-                "低延迟（20ms 缓冲，默认）",
-                "平衡（50ms 缓冲，更稳）",
-                "稳定（100ms 缓冲，减少断音/发糊）"
+                "极速（上行 30ms 缓冲，丢包预测补偿，默认）",
+                "平衡（150ms 缓冲，兼顾延迟与稳定）",
+                "稳定（300ms 大缓冲，尽量不断音、不丢字）"
         };
         int cur = 0;
         for (int i = 0; i < values.length; i++) {
-            if (values[i].equals(bufferMode)) cur = i;
+            if (values[i].equals(AudioLinkService.normalizeBufferMode(bufferMode))) cur = i;
         }
         new AlertDialog.Builder(this, dialogTheme())
-                .setTitle("播放缓冲（越稳延迟略高）")
+                .setTitle("传输模式（越稳延迟略高）")
                 .setSingleChoiceItems(names, cur, (d, which) -> {
                     d.dismiss();
                     applyBufferMode(values[which]);
@@ -1518,7 +1518,7 @@ public class MainActivity extends Activity {
                     AudioLinkService.setBufferMode(bufferMode);
                     updateModeLabels();
                     refreshStatus();
-                    toast("播放缓冲：" + bufferModeLabel());
+                    toast("传输模式：" + bufferModeLabel());
                 } else {
                     toast("切换失败" + (err != null ? "：" + err.getMessage() : ""));
                 }
