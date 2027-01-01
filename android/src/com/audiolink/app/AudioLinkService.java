@@ -44,18 +44,25 @@ public class AudioLinkService extends Service {
     private static final String CHANNEL_ID = "audiolink_playback";
     private static final int NOTIFY_ID = 1001;
 
-    /** 播放缓冲模式：low=低延迟(20ms)，balanced=平衡(50ms)，stable=稳定(100ms)。 */
+    /** 播放缓冲模式：low=极速(20ms)，balanced=平衡(150ms)，stable=稳定(300ms 大缓冲)。 */
     public static volatile String bufferMode = "low";
 
+    public static String normalizeBufferMode(String mode) {
+        if ("integrity".equals(mode) || "stable".equals(mode)) return "stable";
+        if ("balanced".equals(mode)) return "balanced";
+        return "low";
+    }
+
     public static int prefillMsFor(String mode) {
-        if ("stable".equals(mode)) return 100;
-        if ("balanced".equals(mode)) return 50;
+        String m = normalizeBufferMode(mode);
+        if ("stable".equals(m)) return 300;
+        if ("balanced".equals(m)) return 150;
         return 20;
     }
 
     /** 热切换预缓冲深度：接收中也能立刻生效，下一次写入即按新目标攒缓冲。 */
     public static void setBufferMode(String mode) {
-        String m = ("stable".equals(mode) || "balanced".equals(mode)) ? mode : "low";
+        String m = normalizeBufferMode(mode);
         bufferMode = m;
         try {
             NativeAudio.setPrefillMs(prefillMsFor(m));
@@ -316,7 +323,7 @@ public class AudioLinkService extends Service {
             // adb reverse 只转发 TCP，USB 连接不能走 UDP 音频，否则会没有声音
             return;
         }
-        boolean enabled = getSharedPreferences("audiolink", MODE_PRIVATE).getBoolean("udp_audio", false);
+        boolean enabled = getSharedPreferences("audiolink", MODE_PRIVATE).getBoolean("udp_audio_v2", true);
         if (!enabled) {
             return;
         }
@@ -455,7 +462,7 @@ public class AudioLinkService extends Service {
         useNative = false;
         int min = AudioTrack.getMinBufferSize(SAMPLE_RATE,
                 AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT);
-        // 低延迟 20ms / 平衡 50ms / 稳定 100ms（不低于系统下限）
+        // 极速 20ms / 平衡 150ms / 稳定 300ms（不低于系统下限）
         int size = Math.max(min, SAMPLE_RATE * 4 * prefillMsFor(bufferMode) / 1000);
         AudioTrack.Builder b = new AudioTrack.Builder()
                 .setAudioAttributes(new AudioAttributes.Builder()

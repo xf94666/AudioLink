@@ -22,7 +22,13 @@ import android.os.PowerManager;
 
 import android.util.Log;
 
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
+import java.net.InetAddress;
 import java.util.Arrays;
+import java.util.Random;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.TimeUnit;
 
 /**
  * 前台服务（mediaProjection 类型）：把手机正在播放的声音抓下来推到电脑。
@@ -41,7 +47,10 @@ public class UplinkService extends Service {
     public static final String EXTRA_DATA = "data";
 
     private static final int SAMPLE_RATE = 48000;
-    private static final int CHUNK_BYTES = 1920; // 10ms 立体声 16bit
+    private static final int CHUNK_BYTES = 1920; // 10ms 立体声 16bit（采集帧）
+    private static final int UNIT_BYTES = 960;   // 5ms 立体声 16bit（UDP 包载荷，避免超过 MTU 分片）
+    private static final int UDP_HDR_BYTES = 10; // "AL" + seq(u32 LE) + sample_index(u32 LE)
+    private static final int CAPTURE_BUFFER_BYTES = CHUNK_BYTES * 8; // 80ms，采集缓冲加大，避免网络抖动时录音溢出
     private static final String CHANNEL_ID = "audiolink_uplink";
     private static final int NOTIFY_ID = 1002;
 
@@ -55,6 +64,10 @@ public class UplinkService extends Service {
     public static volatile long frames = 0;
     public static volatile long bytes = 0;
     public static volatile int level = 0;
+    /** 当前上行传输方式："udp" 或 "ws"。 */
+    public static volatile String transport = "";
+    /** 发送队列满时丢弃的旧帧数（仅极端网络堵塞时增加）。 */
+    public static volatile long queueDrops = 0;
     /** 发送音量（手机→电脑）软件增益：0.0~4.0，1.0 为原始音量。与接收音量相互独立。 */
     public static volatile float volume = 1.0f;
 
@@ -68,6 +81,9 @@ public class UplinkService extends Service {
     private AudioRecord recorder;
     private WsClient ws;
     private Thread worker;
+    private volatile DatagramSocket udpSock;
+    private volatile boolean useUdp = false;
+    private final ArrayBlockingQueue<byte[]> sendQueue = new ArrayBlockingQueue<>(400);
     private PowerManager.WakeLock wakeLock;
     private WifiManager.WifiLock wifiLock;
 
@@ -157,14 +173,18 @@ public class UplinkService extends Service {
         frames = 0;
         bytes = 0;
         level = 0;
+        transport = "";
+        queueDrops = 0;
+        sendQueue.clear();
         worker = new Thread(this::streamLoop, "audiolink-uplink");
         worker.start();
     }
 
     private void streamLoop() {
-        byte[] buf = new byte[CHUNK_BYTES];
         while (!stopped) {
             WsClient w = null;
+            Thread capT = null;
+            Thread sendT = null;
             try {
                 linkDown = false;
                 status = "连接中 " + host + ":" + port;
@@ -172,66 +192,81 @@ public class UplinkService extends Service {
                 if (!deviceId.isEmpty()) {
                     wsPath += "?did=" + deviceId;
                 }
-                // 上行是单向通道：服务端平时只有心跳（约 2 秒一次），不会有音频发回来。
-                // 读超时只作死链兜底，不能再用接收端那套 3 秒，否则正常连接也会被误判断开。
                 w = new WsClient(host, port, wsPath, 30000);
                 w.connect(6000);
                 ws = w;
                 connected = true;
                 log("已连接 " + host + ":" + port);
                 startReader(w);
+                sendQueue.clear();
+                queueDrops = 0;
+                // 非回环地址优先走 UDP（不重传、低延迟）；回环（adb reverse 只转 TCP）或关闭开关时回退 WebSocket
+                boolean wantUdp = !(host.equals("127.0.0.1") || host.equalsIgnoreCase("localhost"))
+                        && getSharedPreferences("audiolink", MODE_PRIVATE).getBoolean("udp_audio_v2", true);
+                useUdp = false;
+                udpSock = null;
+                if (wantUdp) {
+                    try {
+                        DatagramSocket s = new DatagramSocket();
+                        s.setSendBufferSize(1 << 20);
+                        s.connect(InetAddress.getByName(host), port);
+                        udpSock = s;
+                        useUdp = true;
+                        transport = "udp";
+                    } catch (Exception e) {
+                        log("UDP 发送初始化失败，回退 WebSocket: " + e);
+                        udpSock = null;
+                        useUdp = false;
+                    }
+                }
+                if (!useUdp) {
+                    transport = "ws";
+                }
                 createRecorder();
-                log("录音已启动");
-                status = "正在发送手机声音";
+                log("录音已启动 transport=" + transport);
+                status = useUdp ? "正在发送手机声音（UDP）" : "正在发送手机声音（WebSocket）";
                 notifyText("已连上 " + host + ":" + port);
-                AudioRecord rec = recorder;
+                final AudioRecord rec = recorder;
+                final DatagramSocket us = udpSock;
+                final WsClient wc = w;
+                capT = new Thread(() -> captureLoop(rec), "audiolink-uplink-capture");
+                sendT = new Thread(() -> sendLoop(wc, us), "audiolink-uplink-send");
+                capT.start();
+                sendT.start();
                 while (!stopped && !linkDown) {
-                    int n;
                     try {
-                        n = rec.read(buf, 0, buf.length);
-                    } catch (Exception e) {
-                        if (!stopped && !linkDown) {
-                            status = "录音中断: " + e.getMessage();
-                            log("录音中断 " + e);
-                        }
-                        break;
-                    }
-                    if (n < 0) {
-                        if (linkDown) {
-                            break;   // 读线程已判定断线并释放了录音设备，这里安静退出去重连
-                        }
-                        status = "录音失败 " + n;
-                        log("录音失败 code=" + n);
-                        break;
-                    }
-                    if (n == 0) {
-                        continue;
-                    }
-                    applyGain(buf, n);
-                    frames++;
-                    bytes += n;
-                    if ((frames & 15) == 0) {
-                        updateLevel(buf, n);
-                    }
-                    try {
-                        w.sendBinary(n == buf.length ? buf : Arrays.copyOf(buf, n));
-                    } catch (Exception e) {
-                        status = "发送中断: " + e.getMessage();
-                        log("发送中断 " + e);
+                        Thread.sleep(100);
+                    } catch (InterruptedException e) {
                         break;
                     }
                 }
-                log("发送循环结束 linkDown=" + linkDown + " stopped=" + stopped + " 帧=" + frames);
+                log("发送循环结束 linkDown=" + linkDown + " stopped=" + stopped + " 帧=" + frames
+                        + " 队列丢弃=" + queueDrops);
             } catch (Exception e) {
                 status = "失败: " + e.getMessage();
                 log("连接/投音失败 " + e);
             } finally {
                 releaseRecorder();
+                if (capT != null) {
+                    try {
+                        capT.join(300);
+                    } catch (InterruptedException ignored) {
+                    }
+                }
+                if (sendT != null) {
+                    sendT.interrupt();
+                    try {
+                        sendT.join(300);
+                    } catch (InterruptedException ignored) {
+                    }
+                }
+                closeUdp();
                 if (connected) {
                     connected = false;
                     dropCount++;
                 }
                 ws = null;
+                transport = "";
                 if (w != null) {
                     w.close();
                 }
@@ -246,6 +281,148 @@ public class UplinkService extends Service {
         }
         status = "已停止";
         cleanup();
+    }
+
+    /** 采集线程：只负责从 AudioRecord 读 10ms 帧并塞进发送队列，不被网络阻塞。 */
+    private void captureLoop(AudioRecord rec) {
+        byte[] buf = new byte[CHUNK_BYTES];
+        while (!stopped && !linkDown && rec == recorder) {
+            int n;
+            try {
+                n = rec.read(buf, 0, buf.length);
+            } catch (Exception e) {
+                if (!stopped && !linkDown) {
+                    status = "录音中断: " + e.getMessage();
+                    log("录音中断 " + e);
+                }
+                linkDown = true;
+                releaseRecorder();
+                break;
+            }
+            if (n < 0) {
+                if (!linkDown) {
+                    status = "录音失败 " + n;
+                    log("录音失败 code=" + n);
+                    linkDown = true;
+                }
+                releaseRecorder();
+                break;
+            }
+            if (n == 0) {
+                continue;
+            }
+            byte[] frame = (n == buf.length) ? buf.clone() : Arrays.copyOf(buf, n);
+            applyGain(frame, frame.length);
+            frames++;
+            bytes += n;
+            if ((frames & 15) == 0) {
+                updateLevel(frame, frame.length);
+            }
+            if (!sendQueue.offer(frame)) {
+                // 发送队列堆积说明网络发不动：丢最旧帧，保持延迟不越攒越高
+                sendQueue.poll();
+                sendQueue.offer(frame);
+                queueDrops++;
+            }
+        }
+    }
+
+    /** 发送线程：UDP 时把 10ms 采集帧拆成 2 个 5ms 包（10 字节头 + 960B PCM）按序发出。 */
+    private void sendLoop(WsClient w, DatagramSocket s) {
+        if (useUdp && s != null) {
+            byte[] carry = new byte[UNIT_BYTES];
+            int carryLen = 0;
+            int seq = new Random().nextInt(1 << 20);
+            long sampleIndex = 0;
+            byte[] pkt = new byte[UDP_HDR_BYTES + UNIT_BYTES];
+            while (!stopped && !linkDown) {
+                byte[] frame;
+                try {
+                    frame = sendQueue.poll(100, TimeUnit.MILLISECONDS);
+                } catch (InterruptedException e) {
+                    break;
+                }
+                if (frame == null) {
+                    continue;
+                }
+                int off = 0;
+                while (off < frame.length) {
+                    int take = Math.min(UNIT_BYTES - carryLen, frame.length - off);
+                    System.arraycopy(frame, off, carry, carryLen, take);
+                    carryLen += take;
+                    off += take;
+                    if (carryLen == UNIT_BYTES) {
+                        try {
+                            pkt[0] = 'A';
+                            pkt[1] = 'L';
+                            putIntLE(pkt, 2, seq);
+                            putIntLE(pkt, 6, (int) sampleIndex);
+                            System.arraycopy(carry, 0, pkt, UDP_HDR_BYTES, UNIT_BYTES);
+                            s.send(new DatagramPacket(pkt, pkt.length));
+                            seq = (seq + 1) & 0x7fffffff;
+                            sampleIndex += 240;
+                        } catch (Exception e) {
+                            status = "UDP 发送异常: " + e.getMessage();
+                            log("UDP 发送异常 " + e);
+                            linkDown = true;
+                            break;
+                        }
+                        carryLen = 0;
+                    }
+                }
+            }
+            return;
+        }
+        // WebSocket 回退：adb reverse / 回环连接 / 关闭 UDP 时使用
+        byte[] acc = new byte[CHUNK_BYTES];
+        int accLen = 0;
+        while (!stopped && !linkDown) {
+            byte[] frame;
+            try {
+                frame = sendQueue.poll(100, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException e) {
+                break;
+            }
+            if (frame == null) {
+                continue;
+            }
+            int off = 0;
+            while (off < frame.length) {
+                int take = Math.min(CHUNK_BYTES - accLen, frame.length - off);
+                System.arraycopy(frame, off, acc, accLen, take);
+                accLen += take;
+                off += take;
+                if (accLen == CHUNK_BYTES) {
+                    try {
+                        w.sendBinary(Arrays.copyOf(acc, accLen));
+                    } catch (Exception e) {
+                        status = "发送中断: " + e.getMessage();
+                        log("发送中断 " + e);
+                        linkDown = true;
+                        break;
+                    }
+                    accLen = 0;
+                }
+            }
+        }
+    }
+
+    private static void putIntLE(byte[] b, int off, int v) {
+        b[off] = (byte) (v & 0xff);
+        b[off + 1] = (byte) ((v >> 8) & 0xff);
+        b[off + 2] = (byte) ((v >> 16) & 0xff);
+        b[off + 3] = (byte) ((v >> 24) & 0xff);
+    }
+
+    private void closeUdp() {
+        DatagramSocket s = udpSock;
+        udpSock = null;
+        if (s != null) {
+            try {
+                s.close();
+            } catch (Exception ignored) {
+            }
+        }
     }
 
     /** 服务端约每 2 秒发一次 ping，这里持续读并回 pong 保持连接；读线程退出即视为断线。 */
@@ -292,7 +469,7 @@ public class UplinkService extends Service {
                 AudioFormat.CHANNEL_IN_STEREO, AudioFormat.ENCODING_PCM_16BIT);
         AudioRecord r = new AudioRecord.Builder()
                 .setAudioFormat(fmt)
-                .setBufferSizeInBytes(Math.max(min, CHUNK_BYTES * 2))
+                .setBufferSizeInBytes(Math.max(min, CAPTURE_BUFFER_BYTES))
                 .setAudioPlaybackCaptureConfig(cfg)
                 .build();
         if (r.getState() != AudioRecord.STATE_INITIALIZED) {
@@ -363,6 +540,7 @@ public class UplinkService extends Service {
         stopped = true;
         active = false;
         connected = false;
+        closeUdp();
         releaseRecorder();
         MediaProjection p = projection;
         projection = null;
@@ -385,6 +563,7 @@ public class UplinkService extends Service {
             ws.close();
             ws = null;
         }
+        closeUdp();
         releaseRecorder();
         MediaProjection p = projection;
         projection = null;
@@ -501,6 +680,7 @@ public class UplinkService extends Service {
             ws.close();
             ws = null;
         }
+        closeUdp();
         releaseRecorder();
         MediaProjection p = projection;
         projection = null;
