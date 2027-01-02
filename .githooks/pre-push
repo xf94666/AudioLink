@@ -1,0 +1,5 @@
+#!/bin/sh
+# AudioLink pre-push：推送前复核文档与回归哨兵
+set -e
+ROOT=$(git rev-parse --show-toplevel)
+node "$ROOT/tools/check-docs.mjs"

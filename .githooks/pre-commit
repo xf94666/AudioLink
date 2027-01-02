@@ -1,0 +1,9 @@
+#!/bin/sh
+# AudioLink pre-commit：文档/回归哨兵自检 + 敏感文件名拦截
+set -e
+ROOT=$(git rev-parse --show-toplevel)
+node "$ROOT/tools/check-docs.mjs"
+if git diff --cached --name-only --diff-filter=ACM | grep -Eqi '(^|/)(\.env(\..*)?|.*\.(keystore|jks|p12|pem|key)|id_rsa|id_ed25519|paired_devices\.json)$'; then
+  echo "pre-commit 拦截：暂存区包含疑似密钥/私密文件，请移除后再提交" >&2
+  exit 1
+fi
