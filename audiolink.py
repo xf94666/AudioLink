@@ -186,7 +186,7 @@ class WinVolume:
 
 
 def auto_mute_pc(app: web.Application) -> None:
-    """手机连上来的第一刻自动静音电脑；退出时不恢复原来的静音状态。"""
+    """默认不修改电脑音频设置；只有显式传 --automute 才会在手机连上时静音电脑。"""
     st = app.get("automute")
     vol = app.get("vol")
     if not st or not vol or not st["enabled"] or st["done"] or not vol.ok:
@@ -538,6 +538,7 @@ class AudioSink:
         self._hist = None
         self._conceal_run = 0
         self._was_concealed = False
+        self._plc_gain = 1.0
         # 手机→电脑「播放音量」：0.0~2.0 倍，1.0 为原始音量（电脑端网页/接口可调）
         self.volume = 1.0
 
@@ -569,6 +570,11 @@ class AudioSink:
     def _max_conceal_units(self) -> int:
         # 极速最多补 60ms；平衡 300ms；稳定最多补 400ms，超过就跳过或等新流
         return {"low": 12, "balanced": 60, "stable": 80}.get(self._mode, 80)
+
+    def _drift_high_units(self) -> int:
+        # 缓冲高于该水位说明手机时钟略快或电脑播放略慢：跳过 5ms 整块降温，
+        # 不再逐块重采样（逐块改速会在每个 5ms 边界产生金属电音）。
+        return min(self.max_units, max(self.prefill_units + 4, int(self.prefill_units * 1.5)))
 
     def _trim_overflow_locked(self) -> None:
         """缓冲超过上限：丢最旧单元，保证延迟有上限；若丢的正是下一播放位置就顺势前移。"""
@@ -698,6 +704,7 @@ class AudioSink:
             self._hist = None
             self._conceal_run = 0
             self._was_concealed = False
+            self._plc_gain = 1.0
             self.starts += 1
             self._stop.clear()
             self._thread = threading.Thread(target=self._play, name="audiolink-sink", daemon=True)
@@ -740,7 +747,7 @@ class AudioSink:
         n = len(mono)
         lag_min = int(0.0025 * SAMPLE_RATE)
         lag_max = min(int(0.015 * SAMPLE_RATE), n - 120)
-        decay = max(0.02, 0.95 ** self._conceal_run)
+        decay = max(0.02, 0.85 ** self._conceal_run)
         voiced = False
         gen = None
         if lag_max > lag_min + 8 and n >= 480:
@@ -771,7 +778,7 @@ class AudioSink:
                     c = float(np.dot(a, b)) / den
                     if c > best_corr:
                         best_corr, best_l = c, l
-            if best_l >= lag_min and best_corr >= 0.45:
+            if best_l >= lag_min and best_corr >= 0.55:
                 period = best_l
                 period_data = last[n - period:n]
                 reps = (out_frames + period - 1) // period
@@ -784,13 +791,19 @@ class AudioSink:
             else:
                 gen = np.zeros((out_frames, CHANNELS), dtype=np.float32)
                 gen[out_frames - n:] = last
-        # 响度跟随最近 20ms 的能量，再按连续丢包次数平滑衰减，避免补偿段忽大忽小/突然断掉
+        # 响度跟随最近 20ms 的能量，再按连续丢包次数平滑衰减，避免补偿段忽大忽小/突然断掉。
+        # 旧版 0.95^run 衰减太慢：连丢 60ms 时仍在用 54% 音量循环基音，听起来像持续电音；
+        # 改成 0.85^run 并逐采样平滑过渡增益，短丢字更自然、长丢包尽快收住不嗡嗡响。
         recent = last[-min(len(last), 960):]
         recent_rms = math.sqrt(float(np.mean(recent * recent)) + 1e-12)
         gen_rms = math.sqrt(float(np.mean(gen * gen)) + 1e-12)
+        target_gain = decay
         if recent_rms > 1e-4 and gen_rms > 1e-6:
-            gen = gen * min(2.0, recent_rms / gen_rms)
-        return (gen * decay).astype(np.float32)
+            target_gain *= min(2.0, recent_rms / gen_rms)
+        start_gain = max(0.02, min(2.0, self._plc_gain))
+        ramp = np.linspace(start_gain, target_gain, out_frames, dtype=np.float32)[:, None]
+        self._plc_gain = target_gain
+        return (gen * ramp).astype(np.float32)
 
     def _play(self) -> None:
         com_owned = False
@@ -830,8 +843,20 @@ class AudioSink:
 
             with speaker.player(samplerate=SAMPLE_RATE, channels=CHANNELS,
                                 blocksize=play_chunk) as player:
+                dev_check_ts = 0.0
                 while not self._stop.is_set():
                     now = time.time()
+                    if now - dev_check_ts > 2.0:
+                        dev_check_ts = now
+                        try:
+                            cur_dev = _sc.default_speaker().name
+                        except Exception:
+                            cur_dev = ""
+                        if cur_dev and cur_dev != self.device:
+                            # Windows 默认播放设备被切换/蓝牙耳机重连后，旧播放流仍绑在旧设备上会“无声”
+                            self.reason = f"默认输出设备切换为 {cur_dev}，重新启动播放"
+                            log(f"手机→电脑 {self.reason}")
+                            break
                     with self._cond:
                         if self._play_index is None:
                             if self.frames and now - self.last_ts > 5:
@@ -849,6 +874,12 @@ class AudioSink:
                         if pcm is not None:
                             self._play_index = idx + 1
                             self._conceal_run = 0
+                            self._plc_gain = 1.0
+                            if fill > self._drift_high_units():
+                                # 缓冲偏多：丢掉这一个 5ms 单元并让下一帧淡入，避免延迟越积越大
+                                self.dropped += 1
+                                self._was_concealed = True
+                                continue
                         else:
                             if not self._units and now - self.last_ts > 0.12:
                                 # 流已结束/长时间无新包：停止继续猜音，避免结尾拖出一截补偿声
@@ -895,36 +926,6 @@ class AudioSink:
                         self._hist = np.concatenate((self._hist, arr.astype(np.float32)), axis=0)
                         if len(self._hist) > 1920:
                             self._hist = self._hist[-1920:]
-                    # 时钟漂移补偿：真实帧按缓冲深度微调播放速率（±0.4% / ±0.5%）
-                    if pcm is not None:
-                        err = fill - self.prefill_units
-                        if self._mode == "low":
-                            kp, maxd = 0.0015, 0.004
-                        elif self._mode == "balanced":
-                            kp, maxd = 0.0006, 0.005
-                        else:
-                            kp, maxd = 0.0003, 0.005
-                        rate = 1.0 + max(-maxd, min(maxd, err * kp))
-                        if abs(rate - 1.0) > 2e-4:
-                            out_len = max(8, int(round(play_frames / rate)))
-                            if out_len != play_frames:
-                                # 三次插值重采样（比线性插值失真小很多，避免时钟微调时声音发毛）
-                                pos = np.linspace(0.0, play_frames - 1, out_len, dtype=np.float32)
-                                i = np.floor(pos).astype(np.int32)
-                                f = (pos - i).astype(np.float32)[:, None]
-                                src_len = play_frames
-                                i0 = np.clip(i - 1, 0, src_len - 1)
-                                i1 = np.clip(i, 0, src_len - 1)
-                                i2 = np.clip(i + 1, 0, src_len - 1)
-                                i3 = np.clip(i + 2, 0, src_len - 1)
-                                p0, p1, p2, p3 = arr[i0], arr[i1], arr[i2], arr[i3]
-                                arr = 0.5 * (
-                                    2.0 * p1
-                                    + (-p0 + p2) * f
-                                    + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * f * f
-                                    + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * f * f * f
-                                )
-                                arr = arr.astype(np.float32)
                     g = self.volume
                     if abs(g - 1.0) > 1e-3:
                         arr = _apply_gain_np(arr, np, g)
@@ -1585,6 +1586,8 @@ async def api_hello(request: web.Request) -> web.Response:
         di["selected"] = did
     if not _is_local(ip):
         auto_mute_pc(app)
+    sink: AudioSink = app["sink"]
+    own_uplink = di["selected"] == did and sink.active
     return web.json_response(
         {
             "ok": True,
@@ -1597,6 +1600,9 @@ async def api_hello(request: web.Request) -> web.Response:
             "latency_view": app.get("latency_view", "total"),
             "paired": paired,
             "pair_pending": pair_pending,
+            "uplink_active": bool(own_uplink),
+            "uplink_buffer_ms": sink.queue_ms() if own_uplink else -1,
+            "uplink_transport": sink.transport if own_uplink else "",
         }
     )
 
@@ -1712,6 +1718,13 @@ async def api_audio_buffer(request: web.Request) -> web.Response:
     mode = normalize_buffer_mode(raw)
     request.app["audio_buffer"] = mode
     request.app["sink"].set_buffer_mode(mode)
+    # 音频延迟模式随三档自动联动：极速用 5ms 采集帧，平衡/稳定用 10ms 帧，不再单独让用户选
+    try:
+        pump: AudioPump = request.app["pump"]
+        pump.set_frame_ms(5 if mode == "low" else 10)
+        _dv(request.app)["audio_mode"] = audio_mode_name(pump.frame_ms)
+    except Exception:
+        pass
     ms = AUDIO_BUFFER_PREFILL_MS[mode]
     names = {
         "low": "极速（上行 30ms 缓冲 + 丢包补偿）",
@@ -2218,16 +2231,11 @@ textarea:focus{border-color:var(--acc)}
     <div class="note" style="margin-top:4px">按 dB 均匀调节：0 dB 为原始音量，+6 dB ≈ 200%，最高约 +12 dB ≈ 400%；往左衰减，最低为静音。</div>
     <div class="row" style="margin-top:10px;gap:8px">
       <span class="mono" style="flex:none">音频模式</span>
-      <button class="modebtn on" data-mode="normal" id="m_normal">普通模式</button>
-      <button class="modebtn" data-mode="fast" id="m_fast">极速模式</button>
-    </div>
-    <div class="row" style="margin-top:8px;gap:8px">
-      <span class="mono" style="flex:none">传输模式</span>
       <button class="modebtn bufbtn on" data-buf="low">极速</button>
       <button class="modebtn bufbtn" data-buf="balanced">平衡</button>
       <button class="modebtn bufbtn" data-buf="stable">稳定</button>
     </div>
-    <div class="note" style="margin-top:4px">极速：UDP 不重传，上行约 30ms 缓冲，丢包用预测延拓补上，延迟最低；平衡：约 150ms 缓冲；稳定：约 300ms 大缓冲 + 时钟微调，宁可多等一点也尽量不断音、不丢字。</div>
+    <div class="note" style="margin-top:4px">极速：延迟最低（上行约 30ms 缓冲）；平衡：约 150ms 缓冲，兼顾延迟和稳定；稳定：约 300ms 大缓冲，宁可多等一点也尽量不断音、不丢字。</div>
     <div class="row" style="margin-top:8px;gap:8px">
       <span class="mono" style="flex:none">延迟显示</span>
       <button class="lvbtn modebtn on" data-lv="total">总时延</button>
@@ -3748,7 +3756,7 @@ async def run(args: argparse.Namespace) -> None:
         app["udp_sock"] = None
         log(f"UDP 音频发送未启动: {exc}")
     app["vol"] = WinVolume()
-    app["automute"] = {"enabled": not args.no_automute, "done": False}
+    app["automute"] = {"enabled": bool(getattr(args, "automute", False)), "done": False}
     app["devinfo"] = {
         "devices": {},
         "audio_mode": "normal",
@@ -3884,7 +3892,8 @@ def main() -> None:
     parser.add_argument("--name", default="", help="这台电脑在手机端显示的名字（默认取主机名）")
     parser.add_argument("--tui", action="store_true", help="强制使用终端面板（默认在终端里自动启用）")
     parser.add_argument("--plain", action="store_true", help="不用终端面板，按普通日志方式输出")
-    parser.add_argument("--no-automute", action="store_true", help="手机连上时不要自动静音电脑")
+    parser.add_argument("--automute", action="store_true", help="手机连上时自动静音电脑（默认不修改电脑音频设置）")
+    parser.add_argument("--no-automute", action="store_true", help="兼容旧参数：默认已不自动静音电脑")
     parser.add_argument("--voice-hotkey", default="Ctrl+Q", help="电脑端语音输入快捷键，默认 Ctrl+Q")
     parser.add_argument("--mic-device", default="CABLE Input",
                         help="虚拟声卡播放端名字（包含即可），默认 CABLE Input（VB-Audio Virtual Cable）")

@@ -86,7 +86,6 @@ public class MainActivity extends Activity {
     private int delayMode = DLY_TOTAL;
     private String themeMode = "auto";
     private boolean autoReconnect = true;
-    private boolean udpAudio = false;
     private int volSend = 100;   // 发送音量（手机→电脑）线性增益百分比，0~400
     private int volRecv = 100;   // 接收音量（电脑→手机）线性增益百分比，0~400
     private String bufferMode = "low";   // 传输模式：low 极速 / balanced 平衡 / stable 稳定
@@ -146,6 +145,8 @@ public class MainActivity extends Activity {
 
     private boolean polling = false;
     private int tick = 0;
+    /** 电脑端实时上报的上行缓冲排队毫秒数（来自 /api/hello 实测），-1 表示还没拿到。 */
+    private volatile int uplinkPcBufMs = -1;
 
     private final Runnable pollTask = new Runnable() {
         @Override
@@ -192,7 +193,6 @@ public class MainActivity extends Activity {
             getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString("did", deviceId).apply();
         }
         autoReconnect = getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean("autoreconnect", true);
-        udpAudio = getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean("udp_audio_v2", true);
         volSend = getSharedPreferences(PREFS, MODE_PRIVATE).getInt("vol_send", 100);
         volRecv = getSharedPreferences(PREFS, MODE_PRIVATE).getInt("vol_recv", 100);
         if (volSend < 0 || volSend > 400) volSend = 100;
@@ -684,10 +684,7 @@ public class MainActivity extends Activity {
 
         LinearLayout modeCard = card(page, 20);
         modeCard.addView(label("设置"));
-        tvAudioModeVal = row(modeCard, "audio", "音频模式", "普通 / 极速 · 手机和电脑同步", audioModeLabel(), cAccent,
-                true, v -> chooseAudioMode());
-        addDivider(modeCard);
-        tvAudioBufferVal = row(modeCard, "audio", "传输模式", "极速低延迟 / 平衡 / 稳定不断音 · 双端同步", bufferModeLabel(), cAccent,
+        tvAudioBufferVal = row(modeCard, "audio", "音频模式", "极速低延迟 / 平衡 / 稳定不断音 · 双端同步", bufferModeLabel(), cAccent,
                 true, v -> chooseBufferMode());
         addDivider(modeCard);
         tvAudioDelayVal = row(modeCard, "delay", "时延显示", "默认只显示总时延", delayModeLabel(), cAccent,
@@ -1244,22 +1241,8 @@ public class MainActivity extends Activity {
             getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean("autoreconnect", checked).apply();
         });
         addDivider(conn);
-        tvAudioModeSetVal = row(conn, "audio", "音频模式", "普通 / 极速 · 双端同步", audioModeLabel(), cAccent,
-                true, v -> chooseAudioMode());
-        addDivider(conn);
-        tvAudioBufferSetVal = row(conn, "audio", "传输模式", "极速 30ms / 平衡 150ms / 稳定 300ms · 双端同步", bufferModeLabel(), cAccent,
+        tvAudioBufferSetVal = row(conn, "audio", "音频模式", "极速 30ms / 平衡 150ms / 稳定 300ms · 双端同步", bufferModeLabel(), cAccent,
                 true, v -> chooseBufferMode());
-        addDivider(conn);
-        LinearLayout udpRow = settingRow(conn, "cast", "UDP 传输", "双向优先 UDP，不重传（默认开）");
-        Switch swUdp = new Switch(this);
-        swUdp.setChecked(udpAudio);
-        swUdp.setPadding(0, 0, 0, 0);
-        udpRow.addView(swUdp);
-        swUdp.setOnCheckedChangeListener((b, checked) -> {
-            udpAudio = checked;
-            getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean("udp_audio_v2", checked).apply();
-            toast(checked ? "UDP 传输已开启，重新点「接收 / 发送」生效" : "已切回 WebSocket 传输，重新点「接收 / 发送」生效");
-        });
         addDivider(conn);
         row(conn, "battery", "后台保活", "电池优化", "", cDim,
                 true, v -> openSystem("android.settings.IGNORE_BATTERY_OPTIMIZATION_SETTINGS"));
@@ -1273,8 +1256,8 @@ public class MainActivity extends Activity {
         row(perms, "warning", "权限助手", "连接/发送/说话无法使用时点这里检查", "", cAccent,
                 true, v -> showPermissionDialog());
         addDivider(perms);
-        row(perms, "usb", "USB 调试", "USB 连接需开启", "", cDim,
-                true, v -> openSystem(android.provider.Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS));
+        row(perms, "usb", "USB 网络共享", "普通 USB 免调试 · 自动走 UDP", "", cDim,
+                true, v -> openTetherSettings());
         addDivider(perms);
         row(perms, "cast", "投音授权", "系统弹窗授权", "", cDim,
                 true, v -> toast("点「发送」开启并允许投音"));
@@ -1495,7 +1478,7 @@ public class MainActivity extends Activity {
             if (values[i].equals(AudioLinkService.normalizeBufferMode(bufferMode))) cur = i;
         }
         new AlertDialog.Builder(this, dialogTheme())
-                .setTitle("传输模式（越稳延迟略高）")
+                .setTitle("音频模式（越稳延迟略高）")
                 .setSingleChoiceItems(names, cur, (d, which) -> {
                     d.dismiss();
                     applyBufferMode(values[which]);
@@ -1518,7 +1501,8 @@ public class MainActivity extends Activity {
                     AudioLinkService.setBufferMode(bufferMode);
                     updateModeLabels();
                     refreshStatus();
-                    toast("传输模式：" + bufferModeLabel());
+                    toast("音频模式：" + bufferModeLabel());
+                    AudioLinkService.serverAudioMode = "low".equals(bufferMode) ? "fast" : "normal";
                 } else {
                     toast("切换失败" + (err != null ? "：" + err.getMessage() : ""));
                 }
@@ -1690,9 +1674,6 @@ public class MainActivity extends Activity {
         new Thread(() -> {
             final List<Net.Computer> found = new ArrayList<>();
             try {
-                if (Net.ping("127.0.0.1", DEFAULT_PORT, 500)) {
-                    found.add(new Net.Computer("127.0.0.1", DEFAULT_PORT, "USB 电脑"));
-                }
                 for (Net.Computer c : Net.discover(1000, null)) {
                     if (Net.ping(c.host, c.port, 600)) {
                         boolean dup = false;
@@ -1706,6 +1687,17 @@ public class MainActivity extends Activity {
                             found.add(c);
                         }
                     }
+                }
+                // 普通 USB 网络共享优先；只有没发现 USB 共享网段里的电脑时，才把 USB 调试端口当备用
+                boolean hasUsbNet = false;
+                for (Net.Computer c : found) {
+                    if (Net.isOnIface(c.host, "rndis")) {
+                        hasUsbNet = true;
+                        break;
+                    }
+                }
+                if (!hasUsbNet && Net.ping("127.0.0.1", DEFAULT_PORT, 500)) {
+                    found.add(new Net.Computer("127.0.0.1", DEFAULT_PORT, "USB 电脑"));
                 }
             } catch (Exception ignored) {
             }
@@ -1846,7 +1838,7 @@ public class MainActivity extends Activity {
                 (rec ? "✓ " : "○ ") + "录音",
                 (overlay ? "✓ " : "○ ") + "悬浮窗",
                 (battery ? "✓ " : "○ ") + "电池优化",
-                "› USB 调试",
+                "› USB 网络共享",
                 "› 投音说明"
         };
         new AlertDialog.Builder(this, dialogTheme())
@@ -1881,7 +1873,7 @@ public class MainActivity extends Activity {
                             openSystem("android.settings.IGNORE_BATTERY_OPTIMIZATION_SETTINGS");
                             break;
                         case 4:
-                            openSystem(android.provider.Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS);
+                            openTetherSettings();
                             break;
                         default:
                             toast("点「手机声音→电脑」并允许投音");
@@ -2012,11 +2004,14 @@ public class MainActivity extends Activity {
                 final String am = r.optString("audio_mode", "");
                 final String dv = r.optString("latency_view", "");
                 final String ab = r.optString("audio_buffer", "");
+                final boolean upAct = r.optBoolean("uplink_active", false);
+                final int upBuf = r.optInt("uplink_buffer_ms", -1);
                 final boolean isPaired = r.optBoolean("paired", true);
                 final boolean isPending = r.optBoolean("pair_pending", false);
                 ui.post(() -> {
                     applyRemoteModes(am, dv);
                     applyRemoteBuffer(ab);
+                    uplinkPcBufMs = (upAct && upBuf >= 0) ? upBuf : -1;
                     paired = isPaired;
                     pairPending = isPending;
                     pcName = pc;
@@ -2106,12 +2101,22 @@ public class MainActivity extends Activity {
             final boolean[] usbCands = {false};
 
             if (m == MODE_AUTO || m == MODE_USB) {
-                if (Net.ping("127.0.0.1", DEFAULT_PORT, 700)) {
+                // 普通 USB：优先走「USB 网络共享」(rndis0)，可直接用 UDP，不依赖 USB 调试
+                if (Net.hasIface("rndis")) {
+                    for (Net.Computer c : Net.discover(900, "rndis")) {
+                        if (Net.ping(c.host, c.port, 600)) {
+                            cands.add(c);
+                        }
+                    }
+                    usbCands[0] = !cands.isEmpty();
+                }
+                // USB 调试 / adb reverse 仅作为普通 USB 共享不可用时的备用通道
+                if (cands.isEmpty() && Net.ping("127.0.0.1", DEFAULT_PORT, 700)) {
                     found = "127.0.0.1";
                     kind = "USB";
                 }
             }
-            if (found == null && m == MODE_AUTO) {
+            if (found == null && cands.isEmpty() && m == MODE_AUTO) {
                 // 优先上次选过的电脑，连得上就直接用，不再广播抢答
                 String[] last = loadAddr();
                 if (last != null && !"127.0.0.1".equals(last[0])) {
@@ -2122,15 +2127,6 @@ public class MainActivity extends Activity {
                         kind = Net.isOnIface(last[0], "rndis") ? "USB" : "上次地址";
                     }
                 }
-            }
-            if (found == null && cands.isEmpty() && (m == MODE_AUTO || m == MODE_USB) && Net.hasIface("rndis")) {
-                // 普通 USB：手机开「USB 网络共享」后走 rndis0 广播找电脑，不需要 USB 调试
-                for (Net.Computer c : Net.discover(900, "rndis")) {
-                    if (Net.ping(c.host, c.port, 600)) {
-                        cands.add(c);
-                    }
-                }
-                usbCands[0] = !cands.isEmpty();
             }
             if (found == null && cands.isEmpty() && (m == MODE_AUTO || m == MODE_WIFI)) {
                 String hint = m == MODE_WIFI ? "wlan" : null;
@@ -2375,7 +2371,7 @@ public class MainActivity extends Activity {
             tvHint.setText("确认电脑端已启动");
         } else if (m == MODE_USB) {
             tvHero.setText("USB 未就绪");
-            tvSub.setText(Net.hasIface("rndis") ? "USB共享已开，搜索中…" : "开启「USB 网络共享」或 USB 调试");
+            tvSub.setText(Net.hasIface("rndis") ? "USB共享已开，搜索中…" : "开启「USB 网络共享」");
             tvHint.setText("插线后重试");
         } else if (m == MODE_WIFI) {
             if (!Net.hasIface("wlan")) {
@@ -2644,6 +2640,7 @@ public class MainActivity extends Activity {
 
     private void refreshUplink() {
         boolean on = UplinkService.active;
+        if (!on) uplinkPcBufMs = -1;
         btnUplink.setText(on ? "停止发送" : "发送");
         btnUplink.setTextColor(cOnAccent);
         btnUplink.setBackground(on ? shape(cDanger, 25) : accentGradient(25));
@@ -2706,14 +2703,35 @@ public class MainActivity extends Activity {
             String ust = UplinkService.status == null ? "" : UplinkService.status;
             tvStats.setText(ust.startsWith("连接中") ? "正在连接电脑…" : "发送连接已断开，正在自动重连");
         } else if (upOn) {
-            tvStats.setText("48 kHz · " + audioModeLabel() + " · 电平 " + UplinkService.level + "%");
+            tvStats.setText(uplinkDelayStatsText());
         } else if (host == null) {
             tvStats.setText(connecting ? "正在查找同一网络 / USB 上的电脑" : "请先在「连接」页连接电脑");
         } else if (reconnecting) {
             tvStats.setText("正在自动重连…");
         } else {
-            tvStats.setText("48 kHz · " + audioModeLabel() + " · 选择「接收」或「发送」");
+            tvStats.setText("48 kHz · " + bufferModeLabel() + " · 选择「接收」或「发送」");
         }
+    }
+
+    /** 发送状态的时延显示：同样遵守「时延显示」三档设置（总时延 / 本机 / 完整分项）。 */
+    private String uplinkDelayStatsText() {
+        int q = Math.max(0, UplinkService.queueWaitMs);
+        int pc = uplinkPcBufMs;
+        boolean hasPc = pc >= 0;
+        String level = "电平 " + UplinkService.level + "%";
+        if (delayMode == DLY_DEVICE) {
+            return "48 kHz · " + bufferModeLabel() + " · 本机时延 ~" + q + "ms（发送排队 " + q + "ms）· " + level;
+        }
+        if (delayMode == DLY_FULL) {
+            String s = "48 kHz · " + bufferModeLabel() + " · "
+                    + (hasPc ? "总时延 ~" + (q + pc) + "ms" : "总时延 —")
+                    + " · 本机 " + q + "ms（发送排队）";
+            s += hasPc ? " · 电脑 " + pc + "ms（缓冲）" : " · 电脑 —（等待上报）";
+            return s + " · " + level;
+        }
+        return "48 kHz · " + bufferModeLabel() + " · "
+                + (hasPc ? "总时延 ~" + (q + pc) + "ms" : "总时延 —")
+                + " · " + level;
     }
 
     /** 连接页主卡只显示“连没连、连了哪台”，不再被音频播放状态覆盖。 */

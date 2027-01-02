@@ -3,6 +3,10 @@ __pycache__/
 
 # 运行日志
 server.log
+audiolink-service*.log
+
+# 本机专属信息
+.local/
 
 # Android 构建中间产物与签名文件
 android/build/
