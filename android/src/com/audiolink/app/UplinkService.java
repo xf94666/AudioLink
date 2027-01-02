@@ -70,6 +70,17 @@ public class UplinkService extends Service {
     public static volatile long queueDrops = 0;
     /** 发送音量（手机→电脑）软件增益：0.0~4.0，1.0 为原始音量。与接收音量相互独立。 */
     public static volatile float volume = 1.0f;
+    /** 实测：采集帧在手机发送队列里的平均等待时间（ms）。 */
+    public static volatile int queueWaitMs = 0;
+
+    private static final class QueuedFrame {
+        final byte[] pcm;
+        final long tNanos;
+        QueuedFrame(byte[] pcm, long tNanos) {
+            this.pcm = pcm;
+            this.tNanos = tNanos;
+        }
+    }
 
     private volatile String host = "127.0.0.1";
     private volatile int port = 8765;
@@ -83,7 +94,7 @@ public class UplinkService extends Service {
     private Thread worker;
     private volatile DatagramSocket udpSock;
     private volatile boolean useUdp = false;
-    private final ArrayBlockingQueue<byte[]> sendQueue = new ArrayBlockingQueue<>(400);
+    private final ArrayBlockingQueue<QueuedFrame> sendQueue = new ArrayBlockingQueue<>(400);
     private PowerManager.WakeLock wakeLock;
     private WifiManager.WifiLock wifiLock;
 
@@ -175,6 +186,7 @@ public class UplinkService extends Service {
         level = 0;
         transport = "";
         queueDrops = 0;
+        queueWaitMs = 0;
         sendQueue.clear();
         worker = new Thread(this::streamLoop, "audiolink-uplink");
         worker.start();
@@ -200,9 +212,9 @@ public class UplinkService extends Service {
                 startReader(w);
                 sendQueue.clear();
                 queueDrops = 0;
-                // 非回环地址优先走 UDP（不重传、低延迟）；回环（adb reverse 只转 TCP）或关闭开关时回退 WebSocket
-                boolean wantUdp = !(host.equals("127.0.0.1") || host.equalsIgnoreCase("localhost"))
-                        && getSharedPreferences("audiolink", MODE_PRIVATE).getBoolean("udp_audio_v2", true);
+                queueWaitMs = 0;
+                // 非回环地址固定优先走 UDP（不重传、低延迟）；回环（adb reverse 只转 TCP）回退 WebSocket
+                boolean wantUdp = !(host.equals("127.0.0.1") || host.equalsIgnoreCase("localhost"));
                 useUdp = false;
                 udpSock = null;
                 if (wantUdp) {
@@ -318,10 +330,10 @@ public class UplinkService extends Service {
             if ((frames & 15) == 0) {
                 updateLevel(frame, frame.length);
             }
-            if (!sendQueue.offer(frame)) {
+            if (!sendQueue.offer(new QueuedFrame(frame, System.nanoTime()))) {
                 // 发送队列堆积说明网络发不动：丢最旧帧，保持延迟不越攒越高
                 sendQueue.poll();
-                sendQueue.offer(frame);
+                sendQueue.offer(new QueuedFrame(frame, System.nanoTime()));
                 queueDrops++;
             }
         }
@@ -336,15 +348,18 @@ public class UplinkService extends Service {
             long sampleIndex = 0;
             byte[] pkt = new byte[UDP_HDR_BYTES + UNIT_BYTES];
             while (!stopped && !linkDown) {
-                byte[] frame;
+                QueuedFrame qf;
                 try {
-                    frame = sendQueue.poll(100, TimeUnit.MILLISECONDS);
+                    qf = sendQueue.poll(100, TimeUnit.MILLISECONDS);
                 } catch (InterruptedException e) {
                     break;
                 }
-                if (frame == null) {
+                if (qf == null) {
                     continue;
                 }
+                long wait = Math.max(0L, (System.nanoTime() - qf.tNanos) / 1_000_000L);
+                queueWaitMs = queueWaitMs <= 0 ? (int) wait : (int) (queueWaitMs * 0.8 + wait * 0.2);
+                byte[] frame = qf.pcm;
                 int off = 0;
                 while (off < frame.length) {
                     int take = Math.min(UNIT_BYTES - carryLen, frame.length - off);
@@ -377,15 +392,18 @@ public class UplinkService extends Service {
         byte[] acc = new byte[CHUNK_BYTES];
         int accLen = 0;
         while (!stopped && !linkDown) {
-            byte[] frame;
+            QueuedFrame qf;
             try {
-                frame = sendQueue.poll(100, TimeUnit.MILLISECONDS);
+                qf = sendQueue.poll(100, TimeUnit.MILLISECONDS);
             } catch (InterruptedException e) {
                 break;
             }
-            if (frame == null) {
+            if (qf == null) {
                 continue;
             }
+            long wait = Math.max(0L, (System.nanoTime() - qf.tNanos) / 1_000_000L);
+            queueWaitMs = queueWaitMs <= 0 ? (int) wait : (int) (queueWaitMs * 0.8 + wait * 0.2);
+            byte[] frame = qf.pcm;
             int off = 0;
             while (off < frame.length) {
                 int take = Math.min(CHUNK_BYTES - accLen, frame.length - off);

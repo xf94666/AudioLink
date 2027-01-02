@@ -7,14 +7,15 @@
 #include <string.h>
 #include <time.h>
 
-// 播放端抖动缓冲：200ms 容量，起始预缓冲 10~20ms，带慢速自适应重采样。
-// 之前只有 10ms 容量，网络/线程稍有抖动就丢最旧采样或补零，听感发糊、断续；
-// 固定 200ms 又会让两端时钟差慢慢把延迟堆到 200ms，所以用轻微变速把水位拉回目标。
-#define RING_FRAMES 9600          // 200ms @ 48kHz
+// 播放端抖动缓冲：500ms 容量，预缓冲按模式 30/150/300ms，带慢速时钟漂移补偿。
+// 旧实现每个回调都用“瞬时水位误差”直接调重采样步长：UDP 每 5/10ms 来一包会让水位
+// 锯齿跳 240/480 帧，步长随之周期性抖动（约 100~200Hz 音高调制），听起来就是电音。
+// 现在水位先做 0.4s 低通平滑，再慢速微调播放速率（最多 ±0.05%），并改用三次插值。
+#define RING_FRAMES 24000         // 500ms @ 48kHz
 #define FRAME_BYTES 4             // 48kHz 立体声 16bit = 4 字节/帧
 #define SAMPLE_RATE 48000
 #define MIN_PREFILL_FRAMES 480    // 10ms
-#define MAX_PREFILL_FRAMES 960    // 20ms
+#define MAX_PREFILL_FRAMES 14400  // 300ms
 
 static AAudioStream *g_stream = NULL;
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -22,13 +23,15 @@ static uint8_t g_buf[RING_FRAMES * FRAME_BYTES];
 static int64_t g_write = 0;       // 已写入帧计数
 static double g_read = 0.0;       // 已消费帧位置（小数用于重采样）
 static int32_t g_primed = 0;      // 已攒够预缓冲并开始出声
-static int32_t g_prefill_frames = 960;  // 当前预缓冲目标帧数（10~120ms 可调）
-static int32_t g_prefill_ms = 20;       // 缓冲模式对应的预缓冲毫秒数（低延迟20/平衡50/稳定100）
+static int32_t g_prefill_frames = 1440;  // 当前预缓冲目标帧数（10~300ms 可调）
+static int32_t g_prefill_ms = 30;       // 缓冲模式对应的预缓冲毫秒数（极速30/平衡150/稳定300）
+static double g_fill_smooth = 0.0;      // 平滑后的水位（帧），避免按包到达锯齿调制步长
+static double g_step = 1.0;             // 当前慢速重采样步长
 static atomic_int g_running = 0;
 
 static int32_t prefill_frames_for_ms(int32_t ms) {
     if (ms < 10) ms = 10;
-    if (ms > 120) ms = 120;
+    if (ms > 300) ms = 300;
     return SAMPLE_RATE * ms / 1000;
 }
 
@@ -59,30 +62,57 @@ static int32_t data_cb(AAudioStream *stream, void *userData, void *audioData, in
         g_primed = 1;
     }
     if (g_primed && avail >= 2.0) {
-        // 水位高于目标 -> 略微加快消费；低于目标 -> 略微放慢，避免长期漂移或频繁丢帧。
-        double err = avail - (double)g_prefill_frames;
-        double step = 1.0 + err * 4e-6;
-        if (step < 0.995) step = 0.995;
-        if (step > 1.005) step = 1.005;
+        // 水位一阶低通（时间常数约 0.4s），滤掉每 5/10ms 来一包 ±240/480 帧的锯齿；
+        // 只有长期平均水位偏离目标时才慢慢改步长，用来抵消手机与电脑的时钟差。
+        double alpha = (double)numFrames / (SAMPLE_RATE * 0.4);
+        if (alpha > 0.2) alpha = 0.2;
+        if (g_fill_smooth <= 0.0) g_fill_smooth = avail;
+        g_fill_smooth += (avail - g_fill_smooth) * alpha;
+        double err = g_fill_smooth - (double)g_prefill_frames;
+        double target_step = 1.0 + err * 1.5e-6;
+        if (target_step < 0.9995) target_step = 0.9995;
+        if (target_step > 1.0005) target_step = 1.0005;
+        g_step += (target_step - g_step) * 0.05;   // 步长本身也平滑，避免突变
+        double step = g_step;
         int16_t *out16 = (int16_t *)out;
         for (int32_t f = 0; f < numFrames; f++) {
-            if (g_read + 1.0 >= (double)g_write) {
+            if (g_read + 2.0 >= (double)g_write) {
                 break;
             }
             int64_t i0 = (int64_t)g_read;
             double frac = g_read - (double)i0;
-            const int16_t *a = ring_frame(i0);
-            const int16_t *b = ring_frame(i0 + 1);
-            double l = (double)a[0] + ((double)b[0] - (double)a[0]) * frac;
-            double r = (double)a[1] + ((double)b[1] - (double)a[1]) * frac;
-            out16[f * 2] = clamp16(l);
-            out16[f * 2 + 1] = clamp16(r);
+            if (i0 >= 1) {
+                // Catmull-Rom 三次插值，比线性插值少高频毛刺
+                const int16_t *m1 = ring_frame(i0 - 1);
+                const int16_t *a = ring_frame(i0);
+                const int16_t *b = ring_frame(i0 + 1);
+                const int16_t *c = ring_frame(i0 + 2);
+                const int16_t *p[4] = {m1, a, b, c};
+                for (int ch = 0; ch < 2; ch++) {
+                    double y0 = p[0][ch], y1 = p[1][ch], y2 = p[2][ch], y3 = p[3][ch];
+                    double c0 = y1;
+                    double c1 = 0.5 * (y2 - y0);
+                    double c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
+                    double c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
+                    double v = ((c3 * frac + c2) * frac + c1) * frac + c0;
+                    out16[f * 2 + ch] = clamp16(v);
+                }
+            } else {
+                const int16_t *a = ring_frame(i0);
+                const int16_t *b = ring_frame(i0 + 1);
+                for (int ch = 0; ch < 2; ch++) {
+                    double v = (double)a[ch] + ((double)b[ch] - (double)a[ch]) * frac;
+                    out16[f * 2 + ch] = clamp16(v);
+                }
+            }
             g_read += step;
             got++;
         }
         if (got < numFrames) {
             // 欠载：剩余部分补零，并重新等待预缓冲，避免碎音
             g_primed = 0;
+            g_fill_smooth = 0.0;
+            g_step = 1.0;
         }
     } else if (g_primed) {
         g_primed = 0;
@@ -130,6 +160,8 @@ JNIEXPORT jint JNICALL Java_com_audiolink_app_NativeAudio_start(
     g_write = 0;
     g_read = 0.0;
     g_primed = 0;
+    g_fill_smooth = 0.0;
+    g_step = 1.0;
     g_prefill_frames = prefill_frames_for_ms(g_prefill_ms);
     pthread_mutex_unlock(&g_lock);
     atomic_store(&g_running, 1);
@@ -153,7 +185,7 @@ JNIEXPORT void JNICALL Java_com_audiolink_app_NativeAudio_write(JNIEnv *env, jcl
     const uint8_t *src = (const uint8_t *)bytes;
     int32_t inFrames = len / FRAME_BYTES;
     if (inFrames > RING_FRAMES) {
-        // 超大帧：只保留最后 200ms，且只移动 src，不移动用于释放的 bytes 指针
+        // 超大帧：只保留最后 500ms，且只移动 src，不移动用于释放的 bytes 指针
         src += (size_t)(inFrames - RING_FRAMES) * FRAME_BYTES;
         inFrames = RING_FRAMES;
     }
@@ -161,7 +193,7 @@ JNIEXPORT void JNICALL Java_com_audiolink_app_NativeAudio_write(JNIEnv *env, jcl
         pthread_mutex_lock(&g_lock);
         double avail = (double)g_write - g_read;
         if (avail + (double)inFrames > (double)RING_FRAMES) {
-            // 只有缓冲真正堆满（>200ms）时才丢最旧数据，避免正常播放时被频繁切掉
+            // 只有缓冲真正堆满（>500ms）时才丢最旧数据，避免正常播放时被频繁切掉
             g_read = (double)(g_write + inFrames - RING_FRAMES);
             if (g_read < 0.0) g_read = 0.0;
             if ((double)g_write - g_read < 2.0) {
@@ -186,10 +218,12 @@ JNIEXPORT void JNICALL Java_com_audiolink_app_NativeAudio_setPrefillMs(JNIEnv *e
     (void)env; (void)clazz;
     pthread_mutex_lock(&g_lock);
     if (ms < 10) ms = 10;
-    if (ms > 120) ms = 120;
+    if (ms > 300) ms = 300;
     int32_t old = g_prefill_frames;
     g_prefill_ms = ms;
     g_prefill_frames = prefill_frames_for_ms(ms);
+    g_fill_smooth = 0.0;
+    g_step = 1.0;
     // 调大缓冲时重新攒预缓冲，避免立刻把旧水位吃空后又断音；调小则保持当前播放不打断
     if (g_prefill_frames > old) {
         g_primed = 0;
@@ -210,6 +244,8 @@ JNIEXPORT void JNICALL Java_com_audiolink_app_NativeAudio_stop(JNIEnv *env, jcla
     g_write = 0;
     g_read = 0.0;
     g_primed = 0;
+    g_fill_smooth = 0.0;
+    g_step = 1.0;
     g_prefill_frames = prefill_frames_for_ms(g_prefill_ms);
     pthread_mutex_unlock(&g_lock);
 }

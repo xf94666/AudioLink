@@ -57,7 +57,7 @@ public class AudioLinkService extends Service {
         String m = normalizeBufferMode(mode);
         if ("stable".equals(m)) return 300;
         if ("balanced".equals(m)) return 150;
-        return 20;
+        return 30;
     }
 
     /** 热切换预缓冲深度：接收中也能立刻生效，下一次写入即按新目标攒缓冲。 */
@@ -316,15 +316,11 @@ public class AudioLinkService extends Service {
         }
     }
 
-    /** 设置里开了「UDP 音频」时，开一个临时 UDP 端口收音频帧（4 字节序号 + PCM）。 */
+    /** 非回环连接固定走 UDP 音频（4 字节序号 + PCM），USB/回环回退 WebSocket。 */
     private void startUdpIfEnabled() {
         stopUdp();
         if (host.equals("127.0.0.1") || host.equalsIgnoreCase("localhost")) {
             // adb reverse 只转发 TCP，USB 连接不能走 UDP 音频，否则会没有声音
-            return;
-        }
-        boolean enabled = getSharedPreferences("audiolink", MODE_PRIVATE).getBoolean("udp_audio_v2", true);
-        if (!enabled) {
             return;
         }
         try {
@@ -462,7 +458,7 @@ public class AudioLinkService extends Service {
         useNative = false;
         int min = AudioTrack.getMinBufferSize(SAMPLE_RATE,
                 AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT);
-        // 极速 20ms / 平衡 150ms / 稳定 300ms（不低于系统下限）
+        // 极速 30ms / 平衡 150ms / 稳定 300ms（不低于系统下限）
         int size = Math.max(min, SAMPLE_RATE * 4 * prefillMsFor(bufferMode) / 1000);
         AudioTrack.Builder b = new AudioTrack.Builder()
                 .setAudioAttributes(new AudioAttributes.Builder()
